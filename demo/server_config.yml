@@ -90,4 +90,7 @@ maintenance:
   # The one window NOT shortened. It is what separates an in-flight upload from an orphan, so it
   # has to stay comfortably clear of the sidecar timeout above.
   objAgeOutSec: 3600
+  # Shortened, so content dropped by a delete or a version limit leaves the bucket within the
+  # session.
+  unreferencedObjAgeOutSec: 300
   taskAgeOutSec: 300

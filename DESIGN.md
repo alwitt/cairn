@@ -140,8 +140,9 @@ for `VolumeList` filtering.
   `VolumeInspect`.
 
 **No `Artifact Object Key Prefix` column.** The key prefix is **service-level
-config** (same for every workspace); the `<ws-id>` segment of the key already
-isolates workspaces. Final object key = `<config prefix>/<workspace ID>/<random>`.
+config** (same for every workspace). Final object key = `<config prefix>/<random>`.
+It carries **no workspace ID**: a storage object can be shared by artifacts in
+different workspaces (§2.3). Staging keys do carry it (§8.1).
 
 #### 2.1.1 Workspace `VolumeState` enum (the sole state)
 `NONE` ⇄ `READY`
@@ -169,47 +170,138 @@ for reconciliation when Docker drifts from the column.
 
 ### 2.2 Artifact
 
+An artifact is a container of versions (§2.4). It points at its **HEAD** version; the
+artifact's content is its HEAD's content. The bytes, their size and their content type
+belong to the HEAD version's storage object (§2.3), not to the artifact row.
+
 | Field | Type | Notes |
 |---|---|---|
 | `ID` | string (ULID) | **Sortable** primary identity. |
 | `WorkspaceID` | string (UUID), FK | Parent workspace. Backs `list_artifacts`, the `(WorkspaceID, Name)` uniqueness constraint, and `ON DELETE CASCADE` when the workspace row is deleted (§4.1). Not derived from the object key. |
 | `Name` | string, unique per workspace | Display name; how the agent refers to it. **No relationship to the object key.** |
 | `Description` | string, optional | Free-text. |
-| `ObjectKey` | string | The **complete** object key in the store. |
-| `MIMEType` | string | **Server-sniffed** content type (§6), stored on the row so `list`/`fetch` report it without a `HeadObject`. **Advisory metadata only** — a label/download-name hint, **not a security boundary** (serving forces `attachment`, §6/§6.5). Also set as the object's `Content-Type`. |
-| `Size` | int64 | Size in bytes (from `GetObjectStat` on the staging object, §6.1). |
-| `State` | string enum | `RECORDED` or `MISSING_OBJECT`. See §2.2.1. |
-| `Revision` | int64 | Content counter: `1` at register, `+1` on every content change (update §6.3, edit §7.6). Never lowered or reset. Renames and description changes leave it alone. **Shown to agents** — it is a counter, not an identifier, so §3 still holds. Backs the edit compare-and-swap (§7.5.2). |
+| `CurrentVersionID` | string (ULID), FK | The HEAD version (§2.4). No `ON DELETE` action, so the database refuses to delete a version while it is HEAD. |
+| `Revision` | int64 | Content counter: `1` at register, `+1` on every HEAD move: each content change (update §6.3, edit §7.6) and each move back to an older version. Never lowered or reset. Renames and description changes leave it alone. **Shown to agents** — it is a counter, not an identifier, so §3 still holds. Backs the edit compare-and-swap (§7.5.2). |
+| `MaxVersions` | int, optional | The most versions the artifact keeps. Unset keeps every version; there is no deployment default. See "Version limit" below. |
 | `CreatedAt` | timestamp | — |
 | `UpdatedAt` | timestamp | — |
 
-- `ObjectKey` is `<config prefix>/<ws-id>/<random>` — a **random suffix, not the
-  name** — so **rename is a pure DB update** (no object move).
-- **Mutable** ≈ `Name`, `Description`. **Immutable** ≈ `ID`, `WorkspaceID`,
-  `ObjectKey` (replaced wholesale on update, §6.3, never edited in place).
-  `Revision` moves only with `ObjectKey`, in the same row update, and only upward
-  (§7.5.2).
+- A version's object key is `<config prefix>/<random>` — a **random suffix,
+  not the name** — so **rename is a pure DB update** (no object move).
+- **Mutable** ≈ `Name`, `Description`, `MaxVersions`. **Immutable** ≈ `ID`,
+  `WorkspaceID`. `CurrentVersionID` and `Revision` move together, in the same row
+  update, and `Revision` only goes up (§7.5.2).
+- **New content adds a version.** Register writes the artifact, its first version, and
+  HEAD at that version, at revision 1. An update with new content adds a version on its
+  object and moves HEAD to it. An update with content one of the artifact's versions
+  already holds adds none: HEAD moves to that version instead, even when it is already
+  HEAD (§6.3). HEAD can also move back to any older version of the same artifact, over
+  REST (§7.1). Each move is one `UPDATE` setting `current_version_id` and
+  `revision = revision + 1`.
+- **The artifact and its first version point at each other.** Each foreign key is
+  checked as its row is written, so register inserts the artifact with no HEAD, then the
+  version, then sets HEAD, all in one transaction. `current_version_id` allows NULL only
+  for that step; a committed artifact always has a HEAD.
+- **Version limit.** With `MaxVersions` set, the oldest versions past the limit are
+  pruned in the same transaction as the write that took the count over it: a new
+  version, or a lower limit. HEAD counts toward the limit but is **never pruned**, even
+  when it is the oldest. A pruned version's object stays until no version uses it and it
+  has aged out; then maintenance removes it (§8.2.1 item 4). The limit is set or removed
+  over REST (§7.1); an agent can't set it (§9).
 
-#### 2.2.1 Artifact `State` enum
-```
-RECORDED ⇄ MISSING_OBJECT
-```
+#### 2.2.1 Lost content and deletion
 
-| State | Meaning |
-|---|---|
-| `RECORDED` | Registered and stored — the normal live state. |
-| `MISSING_OBJECT` | Data-consistency flag: the row's backing object is **gone** (§8.2.1). A **quarantine** state — not auto-remediated, preserves the metadata as evidence of the loss. Discoverable via the `list_artifacts` state-filter option (§7.1); an operator can then **delete** the row (§7.1). |
+- **Lost content is a HEAD with no object.** When maintenance finds an object's bytes
+  gone, it deletes the storage object entry (§2.3). The versions that pointed at it stay,
+  with a NULL `ObjectID`. An artifact whose HEAD is one of them has lost its content. It
+  is not auto-remediated; the artifact listing can filter for it (§7.1), and an operator
+  can then move HEAD to an older version, upload new content, or **delete** the
+  artifact. HEAD can move off a version with no object, but never onto one.
+- **Purge is a row delete.** Deleting an artifact deletes its row and, by cascade, its
+  versions (§4.1, §7.1). The storage objects the versions pointed at are left, rows and
+  bytes. Once no version uses one and it has aged out, maintenance deletes its row, then
+  its bytes (§8.2.1 item 4). This is the **eventual-consistency** model: the DB is
+  authoritative for what exists; the object store is reconciled toward it.
+- There is **no pending state**. The two-call upload (§6.1) defers the DB insert until
+  **after** `CopyObject`, so a row only ever appears already-committed, pointing at
+  bytes that are there — no dangling pending rows by construction.
 
-- **Purge is not a state.** Deleting an artifact is a plain **row delete** (§4.1,
-  §7.1). The object the row referenced is left in the store and reclaimed later as
-  an unassociated object by the object-reaping GC (§8.2.1, §8.3). This is the
-  **eventual-consistency** model: the DB is authoritative for what exists; the
-  object store is reconciled toward it.
-- There is **no `PENDING` state**. The two-call upload (§6.1) defers the DB insert
-  until **after** `CopyObject`, so a row only ever appears already-committed as
-  `RECORDED` — no dangling pending rows by construction.
+### 2.3 Storage object
 
-### 2.3 No tenancy / no ownership
+A storage object records one object cairn stored at a **final key** in the bucket.
+Staging objects (§8.1) are never recorded. Artifact versions (§2.4) point at it, which
+is how the same content is stored once.
+
+| Field | Type | Notes |
+|---|---|---|
+| `ID` | string (ULID) | Primary identity. |
+| `ObjectKey` | string, unique | The complete object key in the store. |
+| `Size` | int64 | Size in bytes. |
+| `MIMEType` | string | Server-sniffed content type. Advisory metadata only, as for artifacts (§2.2). |
+| `Checksum` | string, unique | SHA-256 of the bytes, **standard base64** — the same form the presigned PUT binds as `x-amz-checksum-sha256` (§6.1). The de-dup key. |
+| `CreatedAt` | timestamp | — |
+| `UpdatedAt` | timestamp | — |
+
+- **The checksum is unique across all workspaces.** The same content is stored once,
+  however many artifacts use it. So a storage object belongs to no workspace.
+- **Insert after copy.** The row is written only after `CopyObject` has put the bytes
+  at the final key, the same rule as §6.1. A row never points at an object that is
+  not there yet.
+- **Same checksum twice.** An upload looks up its checksum before copying (§6.1 step
+  2.2). If an entry already holds the content, the upload uses it, and nothing is
+  copied. Two uploads of the same new content at once can both miss the lookup and
+  both copy. The second insert then adds nothing and returns a typed "already exists"
+  error. The insert uses `ON CONFLICT (checksum) DO NOTHING`, so the transaction stays
+  usable (on Postgres a failed insert would abort it). The caller looks up the
+  existing entry by checksum in the same transaction and uses it. Its extra copy is
+  left for the reaper. A clash on `ObjectKey` is not a de-dup case; it fails as a
+  normal insert error.
+- **No state, never changed.** An entry is never updated after it is created. When an
+  object's bytes are found gone, the entry is deleted rather than flagged.
+- **Cairn's own.** Only cairn makes and removes storage objects. A caller can list them
+  (§7.1), but never makes a version on one directly. Content always arrives through an
+  upload, and the checksum lookup reuses an existing object (§6.1 step 2.2).
+- **Two deletes, both row deletes.** Neither touches the bucket. Each audit event keeps
+  the key and checksum as the record of where the bytes were.
+  - The **routine delete** (the unreferenced object sweep's, §8.2.1 item 4) is refused
+    while an artifact version (§2.4) points at the object. It locks the object row,
+    then counts the versions. The lock makes it wait for a version insert that has not
+    committed yet, and makes any later version insert wait for it. So no version can
+    start using the object between the check and the delete.
+  - The **missing-object delete** is for bytes that are gone. It deletes the entry even
+    while versions point at it. The foreign key sets their `ObjectID` to NULL. Its audit
+    event is its own type and lists those versions, so data loss stands apart from
+    routine cleanup.
+
+### 2.4 Artifact version
+
+An artifact version is one version of one artifact. It points at the storage object
+(§2.3) holding its bytes. The artifact points at one of its versions as HEAD (§2.2).
+
+| Field | Type | Notes |
+|---|---|---|
+| `ID` | string (ULID) | Primary identity. Sorts versions by creation. |
+| `ArtifactID` | string (ULID), FK | Parent artifact. `ON DELETE CASCADE`: deleting the artifact deletes its versions. |
+| `ObjectID` | string (ULID), FK, nullable | The storage object holding the bytes. `ON DELETE SET NULL`: NULL means the bytes were lost. |
+| `CreatedAt` | timestamp | — |
+| `UpdatedAt` | timestamp | — |
+
+- **No link table.** A version is itself the link between artifacts and storage
+  objects. Many versions, of one artifact or of many, in any workspace, can point at the
+  same object.
+- **Never changed.** A version is never updated after it is created. The one exception
+  is the database setting `ObjectID` to NULL when the missing-object delete (§2.3)
+  removes its object. The version stays, as the record of the lost content.
+- **One version per content, per artifact.** An update never adds a second version on
+  content the artifact already has; it moves HEAD to the existing one (§6.3). Two
+  updates with the same new content at once can both miss that lookup and both add a
+  version. Two versions then hold the same content, which is harmless.
+- **Removed by a prune or with its artifact.** A version goes when the artifact's
+  version limit prunes it (§2.2), or by cascade when the artifact is deleted. There is
+  no delete for a single version, and the HEAD version can't be deleted: the artifact's
+  HEAD foreign key refuses it.
+
+### 2.5 No tenancy / no ownership
 The service represents **no tenancy model** — no owner/user/org column, no user
 table, no user CRUD. Any such model would dictate multitenancy for consuming
 systems (e.g. an org→group→user hierarchy would not fit a flat `owner`). Instead:
@@ -220,7 +312,7 @@ systems (e.g. an org→group→user hierarchy would not fit a flat `owner`). Ins
   assumes a single tenant, or a caller that pre-namespaces names. This is a
   **documented deployment constraint**, not logic in the service.
 
-### 2.4 No authn / authz
+### 2.6 No authn / authz
 The service performs **no authentication or authorization** of its callers. Like
 `multitool`, it runs behind a reverse proxy where ingress, TLS, and any access
 control live — that is not this service's job.
@@ -264,10 +356,9 @@ resolves names.
 - **Live** → has artifacts and/or a live volume (`VolumeState = READY`).
 - **Deleted** (REST) → the workspace **row is deleted** (guard: only when
   `VolumeState = NONE`, §4.3), and its artifact rows go with it via
-  `ON DELETE CASCADE` — one atomic DB transaction, no object-store interaction. The
-  objects those artifacts referenced are left in the store and reclaimed later as
-  unassociated objects by the object-reaping GC (§8.2.1, §8.3). Likewise, deleting
-  an **artifact** is a plain row delete.
+  `ON DELETE CASCADE`, and their versions with them — one atomic DB transaction, no
+  object-store interaction. The storage objects those versions used are left, rows
+  and bytes (§2.4). Likewise, deleting an **artifact** is a plain row delete.
 
 ### 4.2 Named volume — created & destroyed by the **operator** via REST
 Volume lifecycle is **not** in the agent's control. This is deliberate: other
@@ -555,13 +646,25 @@ guarantee.
    2. **Enforce the single-PUT size cap** — `GetObjectStat` the staging object
       (goutils `S3Client.GetObjectStat` → `S3ObjectStat.Size`) and reject an
       over-cap object here, before any copy (§5.2). "Too big" is an error at this
-      step; no `CopyObject` and no row is created.
+      step; no `CopyObject` and no row is created. The same stat returns the
+      object's **SHA-256** (`S3ObjectStat.CheckSum`). Every staging path sets one
+      (the presigned PUT binds it; the text path's `PutObject` sends it), and an
+      object without one is refused here, before any copy. Then the checksum is
+      **looked up**: if a storage object already holds this content, steps 3–5 are
+      skipped, and step 6 uses that object.
    3. **Ranged-GET** the staging object's leading bytes, **sniff MIME**
       (magic-number lib).
-   4. Generate final key `<prefix>/<ws-id>/<random>`.
+   4. Generate a new random final key `<prefix>/<random>`. A key is never reused.
    5. **`CopyObject`** staging → final with the sniffed `Content-Type`.
-   6. **Insert** the artifact DB row (uniqueness enforced by the DB constraint on
-      `(WorkspaceID, Name)`; a handler pre-check is only a fail-fast optimization).
+   6. In **one transaction**:
+      1. **Record the storage object** (§2.3), if step 5 made a copy: key, size,
+         sniffed MIME, checksum. If another upload of the same content recorded one
+         since the lookup in step 2.2, the insert is skipped and that object is used
+         instead; the new copy is left with no row, and the reaper reclaims it
+         (§8.2.1 item 2).
+      2. **Insert** the artifact DB row with a first version on that object, as
+         HEAD (uniqueness enforced by the DB constraint on `(WorkspaceID, Name)`;
+         a handler pre-check is only a fail-fast optimization).
    7. **Delete** the staging object (best-effort).
 
 **Ordering rule:** copy → insert (constraint-guarded) → best-effort staging
@@ -581,16 +684,23 @@ data-consistency job for aged staging objects (§8.2.1 item 1).
 
 ### 6.3 Update = register minus the insert
 Update reuses the staging flow (including the **same pre-copy checks** as §6.1
-step 2 — staging-key ownership verify, then the single-PUT size cap via
-`GetObjectStat`) but does **not** create a new DB row:
-- New staging upload → **verify staging-key prefix** → **enforce size cap**
-  (`GetObjectStat`) → sniff → **`CopyObject` to a NEW final key** → **update the
-  row's `object_key`/MIME/size** to the new key, bumping `revision` in the same
-  update (§7.5.2) → delete staging.
-- The flip from old key to new key is a single row update → **atomic** (readers
-  always see a complete object).
-- The **old object is orphaned by design** → reaped by the maintenance system
-  (§8.2.1 item 2).
+step 2 — staging-key ownership verify, then the single-PUT size cap and checksum
+via `GetObjectStat`) but does **not** create a new artifact row:
+- New staging upload → **verify staging-key prefix** → **enforce size cap,
+  require checksum** (`GetObjectStat`) → **look up the artifact's versions by
+  checksum**: when one already holds the content, HEAD moves to it in one
+  transaction (the same `UPDATE` as a REST HEAD move, §7.1, raising `revision`), the
+  staging object is deleted, and nothing else happens: no new version, no sniff, no
+  copy → otherwise **look up the checksum** among all storage objects (content
+  already stored skips the sniff and copy, as in §6.1 step 2.2) → sniff → **`CopyObject`
+  to a NEW final key** → in one transaction, **record the storage object** (or use
+  the one another upload just recorded, as in §6.1 step 2.6) and **add a version on
+  it**, moving HEAD and bumping `revision` in the same update (§7.5.2) → delete
+  staging.
+- The HEAD move is a single row update → **atomic** (readers always see a
+  complete object).
+- The **old object stays**, used by the old version, until a version limit prunes
+  that version or the artifact is deleted (§2.2, §2.4).
 
 ### 6.4 Volume-based upload/update: two sidecars in front of the same staging flow
 This path serves **any upload whose bytes are volume-resident** — the MCP
@@ -647,7 +757,9 @@ core path unchanged:
    file — re-deriving it would only mask the drift the checksum bind exists to catch.
 5. **Register / update from staging** — the **existing** core path (§6.1 step 2 /
    §6.3): staging-key verify → size cap re-check → **server-side MIME sniff** →
-   `CopyObject` staging→final → insert/update row → delete staging.
+   `CopyObject` staging→final → record the storage object and insert the artifact
+   or add a version → delete staging. An update whose content one of the artifact's
+   versions already holds only moves HEAD to that version (§6.3).
 
 **TOCTOU fails closed (by design).** The staging PUT is bound to the hash the
 stat/hash sidecar computed. If the file **changes on the shared volume** (§0)
@@ -706,16 +818,17 @@ They reuse the existing core functions rather than adding a third write path:
 | Tool | Flow |
 |---|---|
 | `create_text_artifact` | Name pre-check (§7.6.5) → text checks (§7.6.1), including an in-memory sniff that must report a text type → `PutObject` to a server-generated staging key → `RegisterNewArtifact` (§6.1 step 2). Starts at revision `1`. |
-| `edit_text_artifact` | Load the row → `GET` its current object → text checks → apply the edits → `PutObject` to a staging key → `UpdateArtifactContent` with an **expected revision**, which makes the row update a compare-and-swap (§7.5.2). |
-| `read_text_artifact` | Load the row (must be `RECORDED`) → `GET` its object → text checks → return the requested lines. Nothing is written. |
+| `edit_text_artifact` | Load the row with its HEAD → `GET` the HEAD's object → text checks → apply the edits → `PutObject` to a staging key → `UpdateArtifactContent` with an **expected revision**, which makes the HEAD move a compare-and-swap (§7.5.2). |
+| `read_text_artifact` | Load the row with its HEAD (the HEAD must have its object) → `GET` that object → text checks → return the requested lines. Nothing is written. |
 
-The staging-key ownership check, size cap, server-side MIME sniff, new final key, and
-row flip all stay inside the core functions, so the inline path inherits them unchanged
-and cannot drift from the REST and volume paths.
+The staging-key ownership check, size cap, checksum, checksum lookup, server-side MIME
+sniff, new final key, storage object record, and HEAD move all stay inside the core
+functions, so the
+inline path inherits them unchanged and cannot drift from the REST and volume paths.
 
 **Text size cap.** A separate `artifact.store.maxTextSize` (default 1 MiB; must not
 exceed `maxObjectSize`) bounds every text tool. Writes check it before anything is
-staged; reads check it against the row's `Size` before fetching the object. It is far
+staged; reads check it against the HEAD object's `Size` before fetching it. It is far
 smaller than the object cap because the content travels inside the MCP JSON, and the
 service holds the whole file in memory to edit it.
 
@@ -737,18 +850,23 @@ the agent downloads again to see the new content.
 | Create workspace | DB row only, no volume. |
 | List workspaces | — |
 | Fetch workspace | Record + `VolumeState` (volume ready?) + the **estimated number of containers currently mounting** the workspace volume (from Docker's `RefCount` via `system/df`, §4.3; `-1` when unavailable). |
-| Rename workspace (`Name`) | Pure DB; **no volume guard**. The volume name is derived from the immutable `ID` (§2.1), so rename never affects the volume — safe even with a live, mounted volume. Object key is also ID-based, untouched. |
+| Rename workspace (`Name`) | Pure DB; **no volume guard**. The volume name is derived from the immutable `ID` (§2.1), so rename never affects the volume — safe even with a live, mounted volume. Object keys never carry the workspace name, so they are untouched. |
 | Update workspace `Description` | Pure DB; no guards. |
-| Delete workspace | Refuse unless `VolumeState = NONE` (§4.3); **deletes the workspace row**, cascading to its artifact rows (`ON DELETE CASCADE`) in one transaction. No object-store interaction — the freed objects are reclaimed later by the GC (§8.2.1). |
+| Delete workspace | Refuse unless `VolumeState = NONE` (§4.3); **deletes the workspace row**, cascading to its artifact rows and their versions (`ON DELETE CASCADE`) in one transaction. No object-store interaction — the storage objects the versions used stay, rows and bytes (§2.4), until maintenance removes those no version uses (§8.2.1 item 4). |
 | Create volume | Provision named volume (idempotent). |
 | Delete volume | **Refuse if mounted** (Docker-side check). |
-| **Reap unassociated objects** | Operator-triggered: **immediately launch the object-reaping `tasking` Task** (§8.3), optionally scoped to one workspace's key prefix. The same Task the maintenance loop launches periodically — exposed here so an operator can force prompt reclamation instead of waiting for the next sweep. |
+| **Reap unassociated objects** | Operator-triggered: **immediately launch the object-reaping `tasking` Task** (§8.3). The same Task the maintenance loop launches periodically — exposed here so an operator can force prompt reclamation instead of waiting for the next sweep. |
 | **Generate staging PUT URL** | Caller supplies exact size + base64 SHA-256 (bound into the URL, §6.1 step 1); size cap may fail fast here. Pure object-store; returns `{url, staging_key}`; no DB. |
 | **Register artifact from staging** | §6.1 step 2. **Parent workspace must exist** (§7.5) — refuse otherwise. |
-| List artifacts | Metadata only. A **state filter is a listing option**: by default only `RECORDED` is returned, but the caller may request other states (e.g. `MISSING_OBJECT` for triage, §8.2.1 item 3). The option — not a hardcoded filter — decides what is returned. |
-| Fetch artifact (opt. `?presign` GET URL) | Serves any artifact by ID; a `?presign` GET URL is only minted for a `RECORDED` artifact (a non-`RECORDED` artifact has no servable object), and is minted with `response-content-disposition=attachment` (§6.5). |
-| Delete artifact | **Deletes the artifact row** (from `RECORDED` or `MISSING_OBJECT`); no object-store interaction — the freed object is reclaimed later by the GC (§8.2.1). Idempotent (deleting an absent row is a no-op). |
-| Update artifact from staging | §6.3 (replaces the bytes/`ObjectKey`). **Parent workspace must exist** (§7.5) — refuse otherwise. |
+| List artifacts | Metadata only; each artifact comes with its HEAD version and the HEAD's storage object (`ArtifactWithHead`, §2.2). A **`state` filter is a listing option**, one `HeadObjectStateENUM` value: by default only `PRESENT` (HEAD has its object) is returned, but the caller may ask for `MISSING` (HEAD lost its content, for triage, §8.2.1 item 3) or `ANY`. The option — not a hardcoded filter — decides what is returned. |
+| Fetch artifact (opt. `?presign` GET URL) | Serves any artifact by ID, with its HEAD version and the HEAD's storage object; a `?presign` GET URL is only minted when the HEAD has its object (one whose content was lost has no servable object), and is minted with `response-content-disposition=attachment` (§6.5). |
+| Delete artifact | **Deletes the artifact row** and, by cascade, its versions, whether or not HEAD has its object; no object-store interaction — the storage objects the versions used stay, rows and bytes (§2.4), until maintenance removes those no version uses (§8.2.1 item 4). Idempotent (deleting an absent row is a no-op). |
+| Set artifact version limit | `?max=<n>`, at least 1, sets `MaxVersions`; without `max`, the limit is removed and every version is kept. Pure DB. A limit lower than the version count prunes the oldest versions at once, in the same transaction; HEAD is never pruned (§2.2). `revision` does not change (§7.5.2). |
+| List artifact versions | Metadata only; the artifact's versions, oldest first, each with the storage object holding its bytes (`ArtifactVersionWithObject`), so each reports its checksum. The response names the HEAD version (`head_version_id`). An unknown artifact is not found, not an empty list. The same **`state` listing option** as the artifact list, applied to each version's own object, but it defaults to `ANY`: a history is most useful complete, and a version whose bytes were lost shows with a null object. |
+| Fetch artifact version (opt. `?presign` GET URL) | Addressed under its artifact, which is checked: a version of another artifact is not found. Returns the version with its storage object. The `?presign` and `?ttl` rules are the same as for an artifact fetch: a URL is only minted when the version has its object, and with `response-content-disposition=attachment` (§6.5). |
+| Move artifact HEAD | `?version=<id>` names an existing version of this artifact that still has its object; another artifact's version is not found, and one whose bytes were lost is a conflict. Pure DB: one `UPDATE` that moves HEAD and raises `revision` (§2.2), even when the version is already HEAD. An optional `?revision=<n>` makes it a compare-and-swap (§7.5.2): an artifact past that revision is left alone, and the call is a conflict. Without it, last-writer-wins. |
+| List storage objects | Metadata only, oldest first. Not workspace scoped: a storage object belongs to no workspace (§2.3). Filters: `checksum` (repeatable) answers whether cairn already holds some content. A checksum is base64, so it must be URL-encoded; a value that is not a base64 SHA-256 (for example a `+` sent as-is, which arrives as a space) is a bad request, not an empty list. `id` (repeatable). `unused` lists only objects no version points at, which maintenance removes next (§8.2.1 item 4). `offset` and `limit` page the listing. |
+| Update artifact from staging | §6.3 (adds a version on the new content and moves HEAD to it; content one of the artifact's versions already holds only moves HEAD to that version, raising `revision`). **Parent workspace must exist** (§7.5) — refuse otherwise. |
 | Rename artifact (`Name`) | Pure DB; the object key is random-suffixed so it is untouched (§2.2). Uniqueness enforced by `(WorkspaceID, Name)`. |
 | Update artifact `Description` | Pure DB; no guards. |
 | **Load artifact → volume** | Object → volume (download). Shared data path with MCP `download_artifact` (§7.4). |
@@ -765,11 +883,11 @@ uses.
 
 | Tool | Behavior |
 |---|---|
-| `list_artifacts` | List artifacts in a workspace. Same state-filter listing option as REST (§7.1): defaults to `RECORDED`, other states requestable. Each entry carries its `revision` (§2.2). |
+| `list_artifacts` | List artifacts in a workspace. Same `state` listing option as REST (§7.1), one value: defaults to `PRESENT`, `MISSING` or `ANY` requestable. Each entry carries its `state` (`PRESENT` or `MISSING`) and its `revision` (§2.2). |
 | `download_artifact` | Object → volume. Presign **GET** (`attachment`, §6.5); `cairn-download` sidecar mounts the volume at `/mnt/cairn/ws` (§4.4) and writes to `/mnt/cairn/ws/<path>`. Read direction, single sidecar, no core-register step. **The destination directory must already exist** — the agent prepares it first (§7.5.1). |
 | `upload_artifact` | Volume → object, **new** artifact. **Two sidecars** (stat/hash then upload) in front of the staging + register core path, §6.4 / §7.3. Parent workspace must exist (§7.5). |
 | `update_artifact` | Volume → object, replaces an **existing** artifact's bytes. Same two-sidecar flow as upload (§6.4) but calls the **update** core function. Parent workspace must exist (§7.5). |
-| `delete_artifact` | **Deletes the artifact row** (from `RECORDED` or `MISSING_OBJECT`); the object is reclaimed later by the GC (§8.2.1). Idempotent. |
+| `delete_artifact` | **Deletes the artifact row** and its versions, whether or not HEAD has its object; the storage objects stay (§2.4), until maintenance removes those no version uses (§8.2.1 item 4). Idempotent. |
 | `rename_artifact` | Updates an artifact's name (pure DB update). |
 | `read_text_artifact` | Object → tool result, for a **plain text** artifact (§7.6.1). Returns a range of lines plus the `revision` they belong to. No sidecar (§6.6). See §7.6.3. |
 | `create_text_artifact` | Tool call → object, a **new** artifact from content sent in the call. The name must be free. No sidecar (§6.6). See §7.6.5. |
@@ -941,15 +1059,16 @@ On a mid-transfer failure the error is returned to the agent; the sidecar does
 disposable scratch, §0).
 
 #### 7.5.2 Single-artifact concurrency: revisions and compare-and-swap
-Every content write repoints the artifact row at a **new** object key (§6.3), so the
-row update is the one point every writer passes through. That is where concurrency is
-decided, and the two kinds of writer use it differently:
+Every content write moves the artifact's HEAD: to a new version, or to the version
+that already holds the content (§2.2, §6.3). Either way it is the same row update, so
+the HEAD move is the one point every writer passes through. That is where concurrency
+is decided, and the two kinds of writer use it differently:
 
 - **Whole-file replace is last-writer-wins.** `update_artifact` and the REST content
   updates replace the entire content, so the last row update deciding the winner is
-  the intent. Each writer stages and `CopyObject`s to its **own new key**, then updates
-  the row; the loser's object is immediately unreferenced and is reaped as an aged
-  final object with no row (§8.2.1 item 2).
+  the intent. Each writer stages and `CopyObject`s to its **own new key**, then adds
+  its version and moves HEAD; the loser's version stays in the history, behind the
+  winner's, until the version limit prunes it (§2.2).
 - **Edit is compare-and-swap.** An edit changes *part* of the content, so
   last-writer-wins would silently drop a concurrent writer's change — a lost update.
   `edit_text_artifact` (§7.6.4) therefore writes only if the row still holds the
@@ -957,33 +1076,37 @@ decided, and the two kinds of writer use it differently:
 
 **Invariants.** The compare-and-swap rests on three, which every write path upholds:
 
-1. **A key's bytes never change.** Every content write goes to a new key (§6.2, §6.3),
-   and cairn is the sole credential holder (§5.1), so nothing else writes to the
-   bucket.
-2. **`Revision` and `ObjectKey` change together, in one statement.** Every row update
-   that changes `object_key` sets `revision = revision + 1` in the same `UPDATE` —
-   whole-file replace included — and no other statement touches either column.
-3. **`Revision` only goes up.** Nothing lowers or resets it, including the
-   `MISSING_OBJECT → RECORDED` restore. Otherwise it could go 5 → 6 → 5, and a stale
-   `WHERE revision = 5` would wrongly pass.
+1. **A version's bytes never change.** A version's object is set once (§2.4), and a
+   key's bytes never change: every content write goes to a new key (§6.2, §6.3), and
+   cairn is the sole credential holder (§5.1), so nothing else writes to the bucket.
+2. **`Revision` and `CurrentVersionID` change together, in one statement.** Every row
+   update that moves HEAD sets `revision = revision + 1` in the same `UPDATE` —
+   whole-file replace and moves back to an older version included — and no other
+   statement touches either column.
+3. **`Revision` only goes up.** Nothing lowers or resets it, including a move back to
+   an older version. Otherwise it could go 5 → 6 → 5, and a stale `WHERE revision = 5`
+   would wrongly pass.
 
-Together they mean revision *r* always names the same key *K*, and *K* always holds
-the same bytes. "The row still says revision *r*" is therefore the same statement as
+Together they mean revision *r* always names the same HEAD version *V*, and *V* always
+holds the same bytes. "The row still says revision *r*" is therefore the same statement as
 "the content I read is still the current content" — **checking the revision is
 checking the content.**
 
 **The edit timeline:**
 ```
-1. Load the row               → revision r, object_key K
+1. Load the row               → revision r, HEAD version V, its object key K
    base_revision given and r ≠ base_revision → conflict error now (fail fast only)
 2. GET K                      → revision r's bytes (a failed GET: see "reaper race" below)
 3. Apply the edits in memory  → a miss or multi-match is an error, no retry (§7.6.4)
-4. PutObject to staging → UpdateArtifactContent: size cap, sniff, CopyObject to new key K2
-5. UPDATE artifact
-     SET object_key = K2, revision = revision + 1, mime_type, size, state
+4. PutObject to staging → UpdateArtifactContent: size cap, sniff, CopyObject to new key K2,
+   record K2's storage object
+5. In one transaction: insert version V2 on K2's object, then
+     UPDATE artifact
+     SET current_version_id = V2, revision = revision + 1
      WHERE id = ? AND revision = r          ← the only compare that counts
 6. 1 row  → done; the new revision is r + 1
-   0 rows → another writer committed after step 1. K2 is orphaned (§8.2.1 item 2).
+   0 rows → another writer committed after step 1. The transaction rolls back, which
+            removes V2, and K2's object is left unused, for the reaper (§8.2.1 item 2).
             no base_revision: back to step 1, textMaxAttempts in total (default 3)
             base_revision:    conflict error — the revision only goes up, so a
                               retry can never match
@@ -1000,12 +1123,15 @@ checking the content.**
   bytes are the ones the edits were applied to. Only the row can say whether *K* is
   still current.
 - Step 1's check only saves work; step 5's `WHERE` is the guard. No lock is held
-  across the object-store calls.
+  across the object-store calls. Step 5's transaction does read the row with a lock
+  (`SELECT ... FOR UPDATE` on Postgres) before it writes. That lock lasts only for the
+  short DB transaction. It lets a stale revision fail before the new version is
+  inserted, and keeps the HEAD the audit event names as the one replaced exact.
 
 **The reaper race in step 2.** The reaper ages an object by when it was *written*, not
-by when it lost its row (§8.2.1). So if another writer commits between steps 1 and 2,
-*K* is already an old, unreferenced object, and the next sweep may delete it before the
-GET lands. A failed GET is therefore checked against the row: if the row has moved off
+by when it stopped being used (§8.2.1 item 4). So if other writers commit between steps 1 and
+2 and the version limit prunes *V*, *K* can already be an old, unused object, and the
+next sweep may delete it before the GET lands. A failed GET is therefore checked against the row: if the row has moved off
 *K*, the failure counts as a conflict and the edit goes back to step 1; otherwise the
 failure stands. `read_text_artifact` does the same, restarting its read from the newer
 row, so the content it returns always belongs to the revision it reports.
@@ -1015,11 +1141,14 @@ detects a change and refuses the write, so a change costs only a retry. That is 
 trade-off of optimistic locking: cheap when conflicts are rare, which is the expected
 case for a text artifact a few participants edit now and then.
 
-**Where it lands in code.** `UpdateArtifactObject` takes an optional expected
-revision. When it is set, the update's `Where` gains `AND revision = ?`, and
-`RowsAffected == 0` returns a typed conflict error. Loading the entry before the update
-(which the function does to validate the state transition) is not a compare on its
-own — the `WHERE` is. Whole-file replace passes no expected revision.
+**Where it lands in code.** `UpdateArtifactObject` takes the new version's storage
+object and an optional expected revision. It inserts the version, then runs step 5's
+`UPDATE`. With an expected revision, the update's `Where` gains `AND revision = ?`, and
+`RowsAffected == 0` deletes the new version again and returns a typed conflict error.
+The locked read before the update is a fail-fast, not the compare — the `WHERE` is.
+`MoveArtifactHead`, which moves HEAD to an older version, runs the same `UPDATE` with
+the same optional compare; over REST, the caller's optional `revision` is the expected
+revision (§7.1). Whole-file replace passes no expected revision.
 
 **Strict mode vs. the default.**
 - With `base_revision`, an edit fails if anything changed since the agent's read — the
@@ -1030,8 +1159,9 @@ own — the `WHERE` is. Whole-file replace passes no expected revision.
   through; a change to the text it targets fails it legibly. An agent whose edit
   depends on the rest of the file staying unchanged passes `base_revision`.
 
-**Rename and description updates** touch neither `object_key` nor `revision`, so they
-never conflict with an edit.
+**Rename, description and version limit updates** touch neither `current_version_id`
+nor `revision`, so they never conflict with an edit. A prune never removes HEAD, so it
+never changes what an edit reads either.
 
 **Not chosen.**
 - **Object-store versioning** keeps history, but does not stop two writers who both
@@ -1086,8 +1216,9 @@ Common to all three:
 - **Parent workspace must exist** (§7.5).
 - **Volume state does not matter.** These tools never touch the volume, so they work
   on a workspace whose `VolumeState` is `NONE`.
-- **`MISSING_OBJECT` is refused** by read and edit — there is no object behind the
-  row. Recovery stays with `update_artifact` (§2.2.1).
+- **Lost content is refused** by read and edit — when the HEAD version has no
+  storage object (`state` `MISSING`), there is nothing to read. Recovery stays with
+  `update_artifact` (§2.2.1).
 
 #### 7.6.1 What counts as plain text
 One check, applied by all three tools to the stored content **and** to content the
@@ -1206,9 +1337,11 @@ configuration, not planned). The two populations are distinguished by **key
 prefix**: staging keys under `<staging-prefix>/<ws-id>/…` (workspace-scoped by
 construction, so §6.1 step 2.1 can verify a supplied `staging_key` belongs to the
 target workspace with a plain prefix match), final keys under
-`<config prefix>/<ws-id>/…`. The bucket is a single service-level value; there is
-**no per-workspace bucket**. Reconciliation does **not** rely on a bucket
-lifecycle-expiry rule as a backstop — cleanup is the service's responsibility.
+`<config prefix>/…` with no workspace ID (a storage object can be shared by
+artifacts in different workspaces, §2.3). The bucket is a single service-level
+value; there is **no per-workspace bucket**. Reconciliation does **not** rely on a
+bucket lifecycle-expiry rule as a backstop — cleanup is the service's
+responsibility.
 
 ### 8.2 Data-consistency management
 
@@ -1216,14 +1349,19 @@ lifecycle-expiry rule as a backstop — cleanup is the service's responsibility.
 This is the **sole object-deleter** in the system — deletion is never tied to
 artifact/workspace deletion (those are plain row deletes, §4.1); instead the store
 is continuously reconciled toward the DB. Each job compares object-store contents
-against DB rows. All object deletions are gated by a **configurable grace period**
-that is **load-bearing**: because a purge-by-row-delete removes the row
-first, *every* freed object transits through "unassociated," and *every* in-flight
-upload is transiently unassociated too (the §6.1 copy→insert window; staging objects
-never map to a row at all). The grace window is what separates "in-flight, leave it"
-from "orphan, reclaim it," so it **must exceed the slowest upload's copy→insert gap**.
+against **`storage_objects` rows** (§2.3): an object is claimed when a row names its
+key, whether or not a version uses that row. All object deletions are gated by a
+**configurable grace period** that is **load-bearing**: *every* in-flight upload is
+transiently unassociated (the §6.1 copy→insert window; staging objects never map to a
+row at all), and so is a copy whose content another upload recorded first (§6.1
+step 2.6). The grace window is what separates "in-flight, leave it" from "orphan,
+reclaim it," so it **must exceed the slowest upload's copy→insert gap**.
 
-The two deletion directions (items 1–2) are **detection only** — the actual object
+A `storage_objects` row stays after the versions that used it are pruned or deleted
+with their artifact, so its object is still claimed by items 2–3. Item 4 removes such
+a row, and then its object, once it has aged out.
+
+The deletions (items 1, 2 and 4) are **detection only** — the actual object
 deletes are executed by the object-reaping `tasking` Task (§8.3), which **re-validates
 at delete time** (an object flagged now may gain a backing row before the delete
 runs). Item 3 is a cairn-side DB update.
@@ -1233,22 +1371,36 @@ runs). Item 3 is a cairn-side DB update.
    upload/update that aborted before its best-effort cleanup (§6.1 step 6).
    Reclaimed by the reap Task.
 
-2. **Aged final objects with no backing row** — a final-prefix object referenced by
-   no artifact row, aged past grace. Causes: a **purged** artifact/workspace whose
-   row was deleted (§4.1) — the normal case now; a *failed register/update*
-   (`CopyObject` succeeded, insert/row-update did not); an *update orphan* (§6.3
-   flipped `ObjectKey` to a new key); or an *edit that lost the compare-and-swap*
-   (§7.5.2 — its new key was copied, but the guarded row update matched no row). One
-   remedy — reclaimed by the reap Task.
+2. **Aged final objects with no backing row** — a final-prefix object named by no
+   `storage_objects` row, aged past grace. Causes: a *failed register/update*
+   (`CopyObject` succeeded, the transaction recording it did not); a *duplicate
+   copy* (§6.1 step 2.6 — another upload of the same content recorded it first, so
+   this copy got no row); or an *edit that lost the compare-and-swap* (§7.5.2 — its new key was
+   copied, but the transaction rolled back). One remedy — reclaimed by the reap Task.
 
-3. **Artifact row with a missing object** — a `RECORDED` row whose `ObjectKey`
-   resolves to no object. Detected for free by the same join. A **data-loss
-   signal**, not routine garbage, so it is **not** auto-remediated: transition the
-   row `RECORDED → MISSING_OBJECT` (§2.2.1) — a quarantine that **preserves the
-   metadata as evidence** and surfaces the incident; an operator may then **delete**
-   the row (§7.1). (Guard the transition with the same grace window, so the reap
-   Task's flag→delete gap can't momentarily present a still-in-use object as
-   missing.)
+3. **Storage object row with a missing object** — a `storage_objects` row whose
+   key resolves to no object. Detected for free by the same join. A **data-loss
+   signal**, not routine garbage: the row is removed with
+   `DeleteMissingStorageObject` (§2.3), which records its own audit event. The
+   versions that used it stay, with a NULL `ObjectID`, as the evidence (§2.2.1); an
+   artifact whose HEAD is one of them lists as `state` `MISSING` (§7.1), and an
+   operator may then **update** or **delete** it. (Guard the removal with the same
+   grace window, measured from the row's `CreatedAt`, so an object still landing
+   is not taken for a lost one.) A row already gone when the removal runs, because
+   another maintenance run deleted it first, is not reported: nothing was removed.
+
+4. **Storage object rows no version uses** — a `storage_objects` row no artifact
+   version points at, whose `CreatedAt` is older than its own grace window
+   (`unreferencedObjAgeOutSec`). The age counts from when the row was written, not
+   from when its last version went: a row never changes, so there is no later time to
+   count from. Causes: its versions were pruned by a version limit (§2.2), or deleted
+   with their artifact or workspace (§4.1). The row goes first, through the routine
+   delete (§2.3), which is refused if a version started using the object since the
+   sweep read it. Then the bytes go. Once the row is gone no version can point at the
+   object, and a new upload of the same content copies to a new random key (§6.1 step
+   2.4), so the bytes belong to no one. If deleting them fails, they are left with no
+   row, and item 2 reclaims them. Runs before items 2–3 in each iteration, so the
+   reconcile never reads a row this sweep removed.
 
 #### 8.2.2 Volume-state reconciliation (DB ⇄ Docker)
 `VolumeState` is a DB column but the volume is a Docker object; with synchronous
@@ -1288,12 +1440,12 @@ client + scheduler + a receiver for the `reap-objects` queue, and needs neither 
 workflow engine nor its `notify` feedback wiring.
 
 #### 8.3.1 The `reap-objects` Task
-Self-contained, idempotent, parallel-safe. Optional parameter: a workspace ID to
-scope the sweep to one `<ws-id>` prefix (else the whole bucket).
+Self-contained, idempotent, parallel-safe. It takes no parameters: each run sweeps
+the whole staging and final prefixes.
 1. **List** objects — key-paginated `ListObjects` (pass the previous page's last key
    as `startingKey`), across both the staging and final prefixes (§8.1).
-2. **Join + filter** — keep only keys that are **unassociated** (no artifact row
-   references this `ObjectKey`; staging keys are unassociated by construction) **and
+2. **Join + filter** — keep only keys that are **unassociated** (no `storage_objects`
+   row names this key; staging keys are unassociated by construction) **and
    aged past the grace window** (§8.2.1). This join is the **re-validation**: a key
    is deleted only if it is *still* orphaned at execution time, closing the
    flag-then-delete race against an in-flight upload.
@@ -1317,7 +1469,8 @@ cairn runs its **own** periodic loop (owned by the orchestration system; a resta
 resumes cleanly because every decision is derived from durable DB/store state, never
 in-memory progress). It:
 - runs the **§8.2 reconciliations** — object detection (launching `reap-objects`),
-  `MISSING_OBJECT` flagging, and volume-state drift correction;
+  removal of storage objects no version uses (before the reconcile), missing-object
+  removal, and volume-state drift correction;
 - **reaps terminal `tasking` Tasks** — periodically `ListTasks` for cairn's
   `reap-objects` Tasks in a terminal state (`COMPLETE` / `CANCELLED`) and
   `DeleteTask`s them, so its fire-and-forget launches don't accumulate in `tasking`'s
@@ -1341,7 +1494,7 @@ not fatal: the level-triggered sweep simply retries them next run.
   for the various refusals (mounted-volume, `VolumeState ≠ NONE`, name collision,
   no-volume precondition, …) are left to **implementation time**.
 - **Cross-tenant name-collision** — deployment concern, not solved in-service
-  (§2.3).
+  (§2.5).
 - **Multipart / massive uploads** — single-PUT size cap for the first cut (§5.2).
 - **How the agent *requests* a transfer at a higher level** — the ergonomics of
   chaining tool → save → load across a pipeline.
@@ -1350,6 +1503,10 @@ not fatal: the level-triggered sweep simply retries them next run.
 - **Expected-revision guard on whole-file replace** — `update_artifact` and the REST
   content updates stay last-writer-wins (§7.5.2). The `Revision` column would let them
   take an optional expected revision later; not needed yet.
+- **Agent-set version limit** — only the operator sets `MaxVersions`, over REST
+  (§7.1). An MCP tool could let an agent set it too, but that only makes sense if
+  agents work with versions, and no MCP tool shows versions today (§7.2). There is no
+  use case for it yet.
 - **Editing files in the volume directly** — the text tools (§7.6) edit artifacts in
   the object store. Editing a file in the volume would still need a sidecar, since only
   a container can reach it.

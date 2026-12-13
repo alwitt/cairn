@@ -68,14 +68,15 @@ An **artifact** is a named, durable file belonging to one workspace.
 |---|---|
 | `name` | Unique **per workspace**, same charset as a workspace name. Has **no relationship** to the underlying object key, so renaming moves no bytes. |
 | `description` | Free text, optional. |
-| `mime_type` | Sniffed by the server. Advisory metadata — a label and download-name hint, never a security boundary. |
-| `size` | Size in bytes. |
-| `state` | `RECORDED` — the normal live state — or `MISSING_OBJECT`. |
+| `revision` | 1 when created, and one higher after every content change. |
+| `head` | The HEAD version, which holds the artifact's current content. Every content change moves HEAD: to a new version, or back to the version that already holds that content. |
+| `head_object` | The stored object holding HEAD's bytes: `mime_type` (sniffed by the server; advisory metadata — a label and download-name hint, never a security boundary), `size` in bytes, and SHA-256 `checksum`. `null` when the bytes were lost. |
 
-`MISSING_OBJECT` is a **quarantine flag**, not garbage: it means the row's backing object is gone.
-The metadata is deliberately preserved as evidence of the loss rather than auto-remediated. You can
-find such artifacts through the state filter on any listing, then either repair the artifact by
-uploading content again or delete the row.
+An artifact's **state** is `PRESENT` when its HEAD has its object, or `MISSING` when those bytes
+were lost. `MISSING` is not garbage: the artifact and its versions are deliberately kept as evidence
+of the loss rather than auto-remediated. The state filter on any listing takes one value — `PRESENT`
+(the default), `MISSING` to find lost content, or `ANY`. Repair an artifact by uploading content
+again, or delete it.
 
 ### The two storage layers
 
@@ -358,6 +359,8 @@ maintenance:
   # The grace window separating an in-flight upload from an orphan. MUST comfortably
   # exceed the slowest upload, or a sweep will flag a transfer that is still running.
   objAgeOutSec: 3600
+  # How long a stored object no version uses is kept, counted from when it was written.
+  unreferencedObjAgeOutSec: 86400
   taskAgeOutSec: 86400        # how long finished maintenance tasks are kept
 ```
 
@@ -397,9 +400,12 @@ names to IDs in its own UI or context. All `v1` paths are relative to the config
 | Artifacts | `POST` / `GET /v1/workspaces/{workspaceID}/artifacts` |
 | Save from volume | `POST /v1/workspaces/{workspaceID}/artifact-from-volume` |
 | Artifact | `GET` / `DELETE /v1/artifacts/{artifactID}` |
-| Artifact attributes | `PUT /v1/artifacts/{artifactID}/{name,description}` |
+| Artifact attributes | `PUT /v1/artifacts/{artifactID}/{name,description,max-versions}` |
 | Replace content | `PUT /v1/artifacts/{artifactID}/content` |
+| Versions | `GET /v1/artifacts/{artifactID}/versions`, `GET /v1/artifacts/{artifactID}/versions/{versionID}` |
+| Move HEAD | `PUT /v1/artifacts/{artifactID}/current-version?version={versionID}` |
 | Volume transfer | `POST /v1/artifacts/{artifactID}/{load-in-volume,update-from-volume}` |
+| Storage objects | `GET /v1/objects` |
 | MCP | `POST /v1/mcp` — only when `api.apis.mcp.enable` is true |
 
 Three things worth knowing before you call it:
@@ -553,18 +559,24 @@ listing filters.
 
 `make mtn` runs the second process. It reconciles the database against the two external systems
 cairn tracks — the object store and Docker — and reclaims orphaned objects through a `tasking` task.
-Three consequences you will actually observe:
+Four consequences you will actually observe:
 
-- **Deleting an artifact or a workspace deletes rows, not objects.** The freed objects are reclaimed
-  on a later sweep, so reclamation is eventually consistent, bounded by `maintenance.sweepIntSec`
-  plus `maintenance.objAgeOutSec`. Every deletion is gated by that grace window, which is what
-  separates an orphan from an upload still in flight.
+- **Deleting an artifact or a workspace deletes rows, not objects.** The stored objects its versions
+  used stay, with their storage object rows. A stored object no version uses any more — its
+  artifact was deleted, or a version limit pruned its versions — is removed by a later sweep once
+  it is older than `maintenance.unreferencedObjAgeOutSec`, counted from when it was written.
+- **An object with no storage object row is reclaimed.** It comes from a failed upload, or a copy of
+  content another upload stored at the same time. A later sweep removes it, bounded by
+  `maintenance.sweepIntSec`
+  plus `maintenance.objAgeOutSec`. That grace window is what separates an orphan from an upload
+  still in flight.
 - **A volume removed behind cairn's back self-heals.** A `READY` workspace whose volume has vanished
   is corrected to `NONE`; a volume found for a `NONE` workspace is adopted back to `READY`. A volume
   is disposable scratch, so neither case is flagged as an incident.
-- **An artifact whose object has vanished is flagged, not deleted.** It moves to `MISSING_OBJECT`
-  and stays there as evidence. Find them with the state filter on any listing; repair one by
-  uploading content for it again, or delete the row.
+- **A stored object whose bytes have vanished loses its storage object row; its versions stay.**
+  They are kept, with no object, as evidence, and an artifact whose HEAD is one of them lists as
+  `MISSING`. Find them with the state filter on any listing; repair one by uploading content for it
+  again, or delete it.
 
 The loop is level-triggered — every run re-derives what needs doing from durable state — so a
 restart resumes cleanly and a missed sweep simply gets redone.

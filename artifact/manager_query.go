@@ -16,11 +16,11 @@ import (
 // Artifact Read Operations
 
 /*
-ListWorkspaceArtifacts list artifacts in a particular workspace
+ListWorkspaceArtifacts list artifacts in a particular workspace, each with its HEAD
 
-The filter's state selection is a listing option rather than a hardcoded filter: leaving it
-empty returns artifacts in every state, and the caller decides what to surface - typically
-`RECORDED`, or `MISSING_OBJECT` when triaging (see DESIGN §7.1).
+The filter's HEAD object state is a listing option rather than a hardcoded filter: leaving it
+unset returns every artifact, and the caller decides what to surface - typically `PRESENT`,
+or `MISSING` when triaging lost content (see DESIGN §7.1).
 
 	@param ctx context.Context - execution context
 	@param workspace models.Workspace - workspace this is for
@@ -35,13 +35,14 @@ func (m *managerImpl) ListWorkspaceArtifacts(
 	workspace models.Workspace,
 	filters db.ArtifactQueryFilter,
 	activeSession db.Database,
-) ([]models.Artifact, error) {
-	var entries []models.Artifact
+) ([]models.ArtifactWithHead, error) {
+	var entries []models.ArtifactWithHead
 
 	if err := db.ActiveSessionWrapper(
 		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
 			var err error
-			entries, err = dbClient.ListWorkspaceArtifacts(dbCtx, workspace.ID, filters)
+			filters.WorkspaceID = &workspace.ID
+			entries, err = dbClient.ListArtifactsWithHead(dbCtx, filters)
 			if err != nil {
 				return goutils.NewPersistenceError(
 					fmt.Sprintf("failed to list workspace %s artifacts", workspace.ID), err, true,
@@ -70,10 +71,10 @@ GetArtifact fetch a particular artifact
 */
 func (m *managerImpl) GetArtifact(
 	ctx context.Context, artifactID string, activeSession db.Database,
-) (models.Artifact, error) {
+) (models.ArtifactWithHead, error) {
 	entry, err := m.readArtifactEntry(ctx, artifactID, activeSession)
 	if err != nil {
-		return models.Artifact{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
 			fmt.Sprintf("failed to fetch artifact %s", artifactID), err, true,
 		)
 	}
@@ -86,13 +87,13 @@ func (m *managerImpl) GetArtifact(
 // manager error, so a helper calling this does not stack a second one.
 func (m *managerImpl) readArtifactEntry(
 	ctx context.Context, artifactID string, activeSession db.Database,
-) (models.Artifact, error) {
-	var entry models.Artifact
+) (models.ArtifactWithHead, error) {
+	var entry models.ArtifactWithHead
 
 	if err := db.ActiveSessionWrapper(
 		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
 			var err error
-			entry, err = dbClient.GetArtifact(dbCtx, artifactID)
+			entry, err = dbClient.GetArtifactWithHead(dbCtx, artifactID)
 			if err != nil {
 				return goutils.NewPersistenceError(
 					fmt.Sprintf("failed to read artifact %s", artifactID), err, true,
@@ -101,7 +102,7 @@ func (m *managerImpl) readArtifactEntry(
 			return nil
 		},
 	); err != nil {
-		return models.Artifact{}, err
+		return models.ArtifactWithHead{}, err
 	}
 
 	return entry, nil
@@ -123,13 +124,13 @@ exactly one entry. It backs the MCP layer's name -> ID resolution (see DESIGN §
 */
 func (m *managerImpl) GetArtifactByName(
 	ctx context.Context, workspace models.Workspace, name string, activeSession db.Database,
-) (models.Artifact, error) {
-	var entry models.Artifact
+) (models.ArtifactWithHead, error) {
+	var entry models.ArtifactWithHead
 
 	if err := db.ActiveSessionWrapper(
 		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
 			var err error
-			entry, err = dbClient.GetArtifactByName(dbCtx, workspace.ID, name)
+			entry, err = dbClient.GetArtifactByNameWithHead(dbCtx, workspace.ID, name)
 			if err != nil {
 				return goutils.NewPersistenceError(
 					fmt.Sprintf(
@@ -140,7 +141,7 @@ func (m *managerImpl) GetArtifactByName(
 			return nil
 		},
 	); err != nil {
-		return models.Artifact{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
 			fmt.Sprintf("failed to fetch artifact '%s' of workspace %s", name, workspace.ID),
 			err,
 			true,
@@ -201,52 +202,71 @@ GenerateGetURLForArtifact generate a GET URL for a particular artifact
 
 The caller need to specify a valid TTL for the GET URL.
 
-Only a `RECORDED` artifact can be served: one quarantined as `MISSING_OBJECT` has no backing
-object, so a URL minted for it would only resolve to a not-found at fetch time (see DESIGN
-§7.1).
+Only an artifact whose HEAD has its storage object can be served: one whose HEAD lost its
+content has no object, so a URL minted for it would only resolve to a not-found at fetch time
+(see DESIGN §7.1).
 
 Every URL is minted forcing `Content-Disposition: attachment`, with no branch on who
 consumes it. Minting time is what makes this hold - the disposition is a signed query
 parameter, so neither an uploader nor a sidecar can undermine it (see DESIGN §6.5).
 
 	@param ctx context.Context - execution context
-	@param artifact models.Artifact - artifact this is for
+	@param artifact models.ArtifactWithHead - artifact this is for
 	@param ttl time.Duration - the TTL for the artifact GET URL
 	@returns the GET URL
 */
 func (m *managerImpl) GenerateGetURLForArtifact(
-	ctx context.Context, artifact models.Artifact, ttl time.Duration,
+	ctx context.Context, artifact models.ArtifactWithHead, ttl time.Duration,
 ) (string, error) {
-	if artifact.State != models.ArtifactStateRecorded {
+	if artifact.HeadObject == nil {
 		return "", models.NewArtifactMangerError(
 			fmt.Sprintf("failed to generate GET URL for artifact %s", artifact.ID),
 			goutils.NewConsistencyError(
 				fmt.Sprintf(
-					"artifact %s is '%s'; only a '%s' artifact has a servable object",
-					artifact.ID, artifact.State, models.ArtifactStateRecorded,
+					"artifact %s HEAD version %s lost its content; there is no object to serve",
+					artifact.ID, artifact.Head.ID,
 				), nil, true,
 			),
 			true,
 		)
 	}
 
-	disposition := getURLContentDisposition
-
-	s3Client, err := m.s3Client(ctx)
+	getURL, err := m.presignObjectGetURL(ctx, artifact.HeadObject.ObjectKey, ttl)
 	if err != nil {
 		return "", models.NewArtifactMangerError(
 			fmt.Sprintf("failed to generate GET URL for artifact %s", artifact.ID), err, true,
 		)
 	}
 
-	// The TTL bounds are validated by the object store client, so they are not re-checked here.
+	return getURL, nil
+}
+
+/*
+presignObjectGetURL mint a presigned GET URL for an object in the artifact store.
+
+The URL forces `Content-Disposition: attachment` (see DESIGN §6.5). The TTL bounds are validated
+by the object store client, so they are not checked here.
+
+	@param ctx context.Context - execution context
+	@param objectKey string - key of the object to serve
+	@param ttl time.Duration - the TTL for the GET URL
+	@returns the GET URL
+*/
+func (m *managerImpl) presignObjectGetURL(
+	ctx context.Context, objectKey string, ttl time.Duration,
+) (string, error) {
+	disposition := getURLContentDisposition
+
+	s3Client, err := m.s3Client(ctx)
+	if err != nil {
+		return "", err
+	}
+
 	getURL, err := s3Client.GeneratePresignedGetURL(
-		ctx, m.storeConfig.Bucket, artifact.ObjectKey, ttl, &disposition,
+		ctx, m.storeConfig.Bucket, objectKey, ttl, &disposition,
 	)
 	if err != nil {
-		return "", models.NewArtifactMangerError(
-			fmt.Sprintf("failed to generate GET URL for artifact %s", artifact.ID), err, true,
-		)
+		return "", err
 	}
 
 	return getURL.String(), nil
@@ -265,13 +285,13 @@ the artifact moves to a new object while its content is being read, the read sta
 against the newer entry, up to the configured number of attempts.
 
 	@param ctx context.Context - execution context
-	@param artifact models.Artifact - the artifact to read
+	@param artifact models.ArtifactWithHead - the artifact to read
 	@param offset int - 1-based number of the first line to return
 	@param limit *int - if set, the most lines to return; otherwise every line from offset
 	@returns the selected lines and the entry they were read from
 */
 func (m *managerImpl) ReadTextArtifactContent(
-	ctx context.Context, artifact models.Artifact, offset int, limit *int,
+	ctx context.Context, artifact models.ArtifactWithHead, offset int, limit *int,
 ) (TextArtifactContent, error) {
 	failure := func(err error) (TextArtifactContent, error) {
 		return TextArtifactContent{}, models.NewArtifactMangerError(
@@ -325,4 +345,194 @@ func (m *managerImpl) ReadTextArtifactContent(
 			LineEnding: lineEnding,
 		}, nil
 	}
+}
+
+// ======================================================================================
+// Artifact Version Read Operations
+
+/*
+ListArtifactVersions list the versions of an artifact, oldest first, each with the storage
+object holding its bytes
+
+The artifact is read first, in the same session, so an unknown artifact is a not-found rather
+than an empty list. It is returned with the versions, so the caller can tell which one is HEAD.
+
+The filter's object state is a listing option: leaving it unset returns every version.
+
+	@param ctx context.Context - execution context
+	@param artifactID string - ID of the artifact
+	@param filters db.ArtifactVersionQueryFilter - query filtering conditions. Its artifact ID
+	    is replaced with artifactID.
+	@param activeSession db.Database - if set, this is an existing open DB persistence
+	    layer transaction, and function will perform additional persistence operations
+	    within it.
+	@returns the artifact, and the list of its versions
+*/
+func (m *managerImpl) ListArtifactVersions(
+	ctx context.Context,
+	artifactID string,
+	filters db.ArtifactVersionQueryFilter,
+	activeSession db.Database,
+) (models.ArtifactWithHead, []models.ArtifactVersionWithObject, error) {
+	var artifact models.ArtifactWithHead
+	var versions []models.ArtifactVersionWithObject
+
+	if err := db.ActiveSessionWrapper(
+		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
+			var err error
+			artifact, err = dbClient.GetArtifactWithHead(dbCtx, artifactID)
+			if err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to read artifact %s", artifactID), err, true,
+				)
+			}
+
+			filters.ArtifactID = &artifactID
+			versions, err = dbClient.ListArtifactVersionsWithObject(dbCtx, filters)
+			if err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to list versions of artifact %s", artifactID), err, true,
+				)
+			}
+			return nil
+		},
+	); err != nil {
+		return models.ArtifactWithHead{}, nil, models.NewArtifactMangerError(
+			fmt.Sprintf("failed to list versions of artifact %s", artifactID), err, true,
+		)
+	}
+
+	return artifact, versions, nil
+}
+
+/*
+GetArtifactVersion fetch one version of an artifact, with the storage object holding its bytes
+
+The version must belong to the artifact. Another artifact's version is, for this artifact, a
+version that does not exist, so it is a not-found.
+
+	@param ctx context.Context - execution context
+	@param artifactID string - ID of the artifact the version belongs to
+	@param versionID string - ID of the version to fetch
+	@param activeSession db.Database - if set, this is an existing open DB persistence
+	    layer transaction, and function will perform additional persistence operations
+	    within it.
+	@returns the artifact version
+*/
+func (m *managerImpl) GetArtifactVersion(
+	ctx context.Context, artifactID string, versionID string, activeSession db.Database,
+) (models.ArtifactVersionWithObject, error) {
+	var version models.ArtifactVersionWithObject
+
+	if err := db.ActiveSessionWrapper(
+		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
+			var err error
+			version, err = dbClient.GetArtifactVersionWithObject(dbCtx, versionID)
+			if err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to read version %s", versionID), err, true,
+				)
+			}
+			return nil
+		},
+	); err != nil {
+		return models.ArtifactVersionWithObject{}, models.NewArtifactMangerError(
+			fmt.Sprintf("failed to fetch version %s of artifact %s", versionID, artifactID),
+			err,
+			true,
+		)
+	}
+
+	if version.ArtifactID != artifactID {
+		return models.ArtifactVersionWithObject{}, models.NewArtifactMangerError(
+			fmt.Sprintf("failed to fetch version %s of artifact %s", versionID, artifactID),
+			goutils.NewNotFoundError(
+				fmt.Sprintf("artifact %s has no version '%s'", artifactID, versionID), nil, true,
+			),
+			true,
+		)
+	}
+
+	return version, nil
+}
+
+/*
+GenerateGetURLForVersion generate a GET URL for one version of an artifact
+
+The caller need to specify a valid TTL for the GET URL.
+
+Only a version that has its storage object can be served: one whose bytes were lost has no
+object, so a URL minted for it would only resolve to a not-found at fetch time.
+
+Like `GenerateGetURLForArtifact`, every URL is minted forcing `Content-Disposition:
+attachment` (see DESIGN §6.5).
+
+	@param ctx context.Context - execution context
+	@param version models.ArtifactVersionWithObject - the version to serve
+	@param ttl time.Duration - the TTL for the GET URL
+	@returns the GET URL
+*/
+func (m *managerImpl) GenerateGetURLForVersion(
+	ctx context.Context, version models.ArtifactVersionWithObject, ttl time.Duration,
+) (string, error) {
+	failureMsg := fmt.Sprintf(
+		"failed to generate GET URL for version %s of artifact %s", version.ID, version.ArtifactID,
+	)
+
+	if version.Object == nil {
+		return "", models.NewArtifactMangerError(
+			failureMsg,
+			goutils.NewConsistencyError(
+				fmt.Sprintf(
+					"version %s of artifact %s lost its content; there is no object to serve",
+					version.ID, version.ArtifactID,
+				), nil, true,
+			),
+			true,
+		)
+	}
+
+	getURL, err := m.presignObjectGetURL(ctx, version.Object.ObjectKey, ttl)
+	if err != nil {
+		return "", models.NewArtifactMangerError(failureMsg, err, true)
+	}
+
+	return getURL, nil
+}
+
+// ======================================================================================
+// Storage Object Read Operations
+
+/*
+ListStorageObjects list the storage objects cairn holds, oldest first
+
+A storage object belongs to no workspace, so the listing covers the whole deployment (see
+DESIGN §2.3).
+
+	@param ctx context.Context - execution context
+	@param filters db.StorageObjectQueryFilter - query filtering conditions
+	@param activeSession db.Database - if set, this is an existing open DB persistence
+	    layer transaction, and function will perform additional persistence operations
+	    within it.
+	@returns list of storage objects
+*/
+func (m *managerImpl) ListStorageObjects(
+	ctx context.Context, filters db.StorageObjectQueryFilter, activeSession db.Database,
+) ([]models.StorageObject, error) {
+	var objects []models.StorageObject
+
+	if err := db.ActiveSessionWrapper(
+		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
+			var err error
+			objects, err = dbClient.ListStorageObjects(dbCtx, filters)
+			if err != nil {
+				return goutils.NewPersistenceError("failed to list storage objects", err, true)
+			}
+			return nil
+		},
+	); err != nil {
+		return nil, models.NewArtifactMangerError("failed to list storage objects", err, true)
+	}
+
+	return objects, nil
 }

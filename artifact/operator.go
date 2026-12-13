@@ -49,14 +49,14 @@ type Operator interface {
 
 			@param ctx context.Context - execution context
 			@param workspace models.Workspace - workspace this is for
-			@param artifact models.Artifact - the artifact to download
+			@param artifact models.ArtifactWithHead - the artifact to download
 			@param targetPath string - where to write the artifact within the workspace
 			    volume. Must be absolute, and within the volume mount.
 	*/
 	DownloadArtifact(
 		ctx context.Context,
 		workspace models.Workspace,
-		artifact models.Artifact,
+		artifact models.ArtifactWithHead,
 		targetPath string,
 	) error
 
@@ -103,7 +103,7 @@ type Operator interface {
 		name string,
 		description *string,
 		activeSession db.Database,
-	) (models.Artifact, error)
+	) (models.ArtifactWithHead, error)
 
 	/*
 		UpdateArtifact replace an existing artifact's content from a file in a workspace's
@@ -111,21 +111,22 @@ type Operator interface {
 
 		The same two-sidecar flow as UploadArtifact over the same staging core, differing only
 		at the ends: the target artifact is resolved by the caller rather than named, and the
-		staged object updates a row instead of inserting one (see DESIGN §6.3, §7.3).
+		staged object updates an artifact instead of creating one (see DESIGN §6.3, §7.3).
 
-		An artifact quarantined as `MISSING_OBJECT` is a legitimate target - re-uploading its
-		content is how one is repaired - so there is no artifact-state gate here, unlike
+		An artifact whose HEAD lost its content is a legitimate target - re-uploading its
+		content is how one is repaired - so there is no check on the HEAD's object here, unlike
 		DownloadArtifact (see DESIGN §6.3).
 
 		Concurrent updates to one artifact are last-writer-wins; each writer stages to its own
-		key and the final row update decides the winner (see DESIGN §7.5.2).
+		key and adds its own version, and the HEAD update that runs last decides which one is
+		HEAD (see DESIGN §7.5.2).
 
 		The parent workspace and the artifact are taken as already resolved by the caller, and
 		the artifact must belong to the workspace (see DESIGN §3).
 
 			@param ctx context.Context - execution context
 			@param workspace models.Workspace - workspace this is for
-			@param artifact models.Artifact - the artifact whose content is replaced
+			@param artifact models.ArtifactWithHead - the artifact whose content is replaced
 			@param sourcePath string - the file to upload, within the workspace volume. Must
 			    be absolute, and within the volume mount.
 			@param activeSession db.Database - if set, this is an existing open DB persistence
@@ -136,10 +137,10 @@ type Operator interface {
 	UpdateArtifact(
 		ctx context.Context,
 		workspace models.Workspace,
-		artifact models.Artifact,
+		artifact models.ArtifactWithHead,
 		sourcePath string,
 		activeSession db.Database,
-	) (models.Artifact, error)
+	) (models.ArtifactWithHead, error)
 }
 
 // dockerOperatorImpl implements Operator using docker as the runtime driver

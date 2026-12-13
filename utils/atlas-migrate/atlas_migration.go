@@ -13,6 +13,8 @@ func main() {
 	stmts, err := gormschema.New("postgres").Load(
 		&db.WorkspaceEntry{},
 		&db.ArtifactEntry{},
+		&db.StorageObjectEntry{},
+		&db.ArtifactVersionEntry{},
 		&db.SystemEventAuditEntry{},
 	)
 	if err != nil {

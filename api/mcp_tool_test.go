@@ -316,6 +316,19 @@ func TestMCPListWorkspacesTool(t *testing.T) {
 		result := callMCPTool(t, session, "list_workspaces", map[string]interface{}{})
 		assert.True(result.IsError)
 	})
+
+	// Case 4: a name filter outside the permitted charset is refused before the manager.
+	t.Run("rejects a malformed workspace name filter", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, _ := buildMCPToolSession(t)
+
+		result := callMCPTool(t, session, "list_workspaces", map[string]interface{}{
+			"workspace_names": []string{"has spaces"},
+		})
+		assert.True(result.IsError)
+		assert.Contains(mcpResultText(t, result), "list_workspaces parameters are not valid")
+	})
 }
 
 // TestMCPListArtifactsTool validates the list_artifacts tool.
@@ -328,7 +341,7 @@ func TestMCPListArtifactsTool(t *testing.T) {
 		session, mocks := buildMCPToolSession(t)
 		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateReady)
 		description := "artifact description"
-		artifacts := []models.Artifact{
+		artifacts := []models.ArtifactWithHead{
 			mcpSampleArtifact(workspace.ID, "report-tar", &description),
 		}
 
@@ -343,7 +356,7 @@ func TestMCPListArtifactsTool(t *testing.T) {
 				_ models.Workspace,
 				filters db.ArtifactQueryFilter,
 				_ db.Database,
-			) ([]models.Artifact, error) {
+			) ([]models.ArtifactWithHead, error) {
 				assert.Equal([]string{"report-tar"}, filters.TargetNames)
 				assert.Equal(20, *filters.Limit)
 				return artifacts, nil
@@ -362,13 +375,13 @@ func TestMCPListArtifactsTool(t *testing.T) {
 		assert.Len(decoded.Artifacts, 1)
 		assert.Equal("report-tar", decoded.Artifacts[0].Name)
 		assert.Equal(&description, decoded.Artifacts[0].Description)
-		assert.Equal(models.ArtifactStateRecorded, decoded.Artifacts[0].State)
+		assert.Equal(models.HeadObjectStatePresent, decoded.Artifacts[0].State)
 	})
 
-	// Case 2: omitting the state selection asks the persistence layer for RECORDED only. An
-	// empty selection there means every state, which would show an agent the quarantined
-	// entries it never asked about (see DESIGN §7.1).
-	t.Run("defaults the state selection to RECORDED", func(t *testing.T) {
+	// Case 2: omitting the state asks the persistence layer for PRESENT only. An unset state
+	// there means `ANY`, which would show an agent the lost content it never asked about (see
+	// DESIGN §7.1).
+	t.Run("defaults the state to PRESENT", func(t *testing.T) {
 		assert := assert.New(t)
 
 		session, mocks := buildMCPToolSession(t)
@@ -385,10 +398,8 @@ func TestMCPListArtifactsTool(t *testing.T) {
 				_ models.Workspace,
 				filters db.ArtifactQueryFilter,
 				_ db.Database,
-			) ([]models.Artifact, error) {
-				assert.Equal(
-					[]models.ArtifactStateENUM{models.ArtifactStateRecorded}, filters.ArtifactStates,
-				)
+			) ([]models.ArtifactWithHead, error) {
+				assert.Equal(models.HeadObjectStatePresent, filters.HeadObjectState)
 				return nil, nil
 			}).
 			Once()
@@ -399,9 +410,9 @@ func TestMCPListArtifactsTool(t *testing.T) {
 		assert.False(result.IsError)
 	})
 
-	// Case 3: an explicit state selection is passed through, which is how a caller asks for the
-	// quarantined entries while triaging.
-	t.Run("passes an explicit state selection through", func(t *testing.T) {
+	// Case 3: an explicit state is passed through, which is how a caller asks for the artifacts
+	// whose content was lost while triaging.
+	t.Run("passes an explicit state through", func(t *testing.T) {
 		assert := assert.New(t)
 
 		session, mocks := buildMCPToolSession(t)
@@ -418,19 +429,15 @@ func TestMCPListArtifactsTool(t *testing.T) {
 				_ models.Workspace,
 				filters db.ArtifactQueryFilter,
 				_ db.Database,
-			) ([]models.Artifact, error) {
-				assert.Equal([]models.ArtifactStateENUM{
-					models.ArtifactStateRecorded, models.ArtifactStateMissingObject,
-				}, filters.ArtifactStates)
+			) ([]models.ArtifactWithHead, error) {
+				assert.Equal(models.HeadObjectStateMissing, filters.HeadObjectState)
 				return nil, nil
 			}).
 			Once()
 
 		result := callMCPTool(t, session, "list_artifacts", map[string]interface{}{
 			"workspace_name": workspace.Name,
-			"states": []string{
-				string(models.ArtifactStateRecorded), string(models.ArtifactStateMissingObject),
-			},
+			"state":          string(models.HeadObjectStateMissing),
 		})
 		assert.False(result.IsError)
 	})
@@ -449,6 +456,42 @@ func TestMCPListArtifactsTool(t *testing.T) {
 
 		result := callMCPTool(t, session, "list_artifacts", map[string]interface{}{
 			"workspace_name": "no-such-ws",
+		})
+		assert.True(result.IsError)
+	})
+
+	// Case 5: a name filter outside the permitted charset is refused before any lookup.
+	t.Run("rejects a malformed artifact name filter", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, _ := buildMCPToolSession(t)
+
+		result := callMCPTool(t, session, "list_artifacts", map[string]interface{}{
+			"workspace_name": "unit-test-ws",
+			"artifact_names": []string{"has spaces"},
+		})
+		assert.True(result.IsError)
+		assert.Contains(mcpResultText(t, result), "list_artifacts parameters are not valid")
+	})
+
+	// Case 6: a persistence failure while listing is a tool level refusal.
+	t.Run("refuses on a listing failure", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateReady)
+
+		mocks.workspaces.EXPECT().
+			GetWorkspaceByName(mock.Anything, workspace.Name, nil).
+			Return(workspace, 0, nil).
+			Once()
+		mocks.artifacts.EXPECT().
+			ListWorkspaceArtifacts(mock.Anything, workspace, mock.Anything, nil).
+			Return(nil, artifactDBFailure(goutils.NewSQLError("simulated", nil, true))).
+			Once()
+
+		result := callMCPTool(t, session, "list_artifacts", map[string]interface{}{
+			"workspace_name": workspace.Name,
 		})
 		assert.True(result.IsError)
 	})
@@ -506,7 +549,7 @@ func TestMCPDownloadArtifactTool(t *testing.T) {
 			Once()
 		mocks.artifacts.EXPECT().
 			GetArtifactByName(mock.Anything, workspace, "no-such-artifact", nil).
-			Return(models.Artifact{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
 			Once()
 
 		result := callMCPTool(t, session, "download_artifact", map[string]interface{}{
@@ -544,6 +587,40 @@ func TestMCPDownloadArtifactTool(t *testing.T) {
 		result := callMCPTool(t, session, "download_artifact", map[string]interface{}{
 			"workspace_name": workspace.Name,
 			"artifact_name":  entry.Name,
+			"target_path":    models.WorkspaceMountPath + "/out/report.tar",
+		})
+		assert.True(result.IsError)
+	})
+
+	// Case 4: a name outside the permitted charset is refused before any lookup.
+	t.Run("rejects a malformed artifact name before any lookup", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, _ := buildMCPToolSession(t)
+
+		result := callMCPTool(t, session, "download_artifact", map[string]interface{}{
+			"workspace_name": "unit-test-ws",
+			"artifact_name":  "not a valid name",
+			"target_path":    models.WorkspaceMountPath + "/out/report.tar",
+		})
+		assert.True(result.IsError)
+		assert.Contains(mcpResultText(t, result), "download_artifact parameters are not valid")
+	})
+
+	// Case 5: an unknown workspace is refused before the artifact lookup.
+	t.Run("refuses an unknown workspace before the artifact lookup", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+
+		mocks.workspaces.EXPECT().
+			GetWorkspaceByName(mock.Anything, "no-such-ws", nil).
+			Return(models.Workspace{}, 0, dbFailure(unknownWorkspace("no-such-ws"))).
+			Once()
+
+		result := callMCPTool(t, session, "download_artifact", map[string]interface{}{
+			"workspace_name": "no-such-ws",
+			"artifact_name":  "report-tar",
 			"target_path":    models.WorkspaceMountPath + "/out/report.tar",
 		})
 		assert.True(result.IsError)
@@ -646,13 +723,32 @@ func TestMCPUploadArtifactTool(t *testing.T) {
 			UploadArtifact(
 				mock.Anything, workspace, mock.Anything, "scan-json", mock.Anything, nil,
 			).
-			Return(models.Artifact{}, artifactOpFailure(goutils.NewBadInputError(
+			Return(models.ArtifactWithHead{}, artifactOpFailure(goutils.NewBadInputError(
 				"artifact name is already taken", nil, true,
 			))).
 			Once()
 
 		result := callMCPTool(t, session, "upload_artifact", map[string]interface{}{
 			"workspace_name": workspace.Name,
+			"source_path":    models.WorkspaceMountPath + "/work/scan.json",
+			"artifact_name":  "scan-json",
+		})
+		assert.True(result.IsError)
+	})
+
+	// Case 5: an unknown workspace is refused before the operator runs.
+	t.Run("refuses an unknown workspace before the operator", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+
+		mocks.workspaces.EXPECT().
+			GetWorkspaceByName(mock.Anything, "no-such-ws", nil).
+			Return(models.Workspace{}, 0, dbFailure(unknownWorkspace("no-such-ws"))).
+			Once()
+
+		result := callMCPTool(t, session, "upload_artifact", map[string]interface{}{
+			"workspace_name": "no-such-ws",
 			"source_path":    models.WorkspaceMountPath + "/work/scan.json",
 			"artifact_name":  "scan-json",
 		})
@@ -711,13 +807,53 @@ func TestMCPUpdateArtifactTool(t *testing.T) {
 			Once()
 		mocks.artifacts.EXPECT().
 			GetArtifactByName(mock.Anything, workspace, "no-such-artifact", nil).
-			Return(models.Artifact{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
 			Once()
 
 		result := callMCPTool(t, session, "update_artifact", map[string]interface{}{
 			"workspace_name": workspace.Name,
 			"artifact_name":  "no-such-artifact",
 			"source_path":    models.WorkspaceMountPath + "/work/scan.json",
+		})
+		assert.True(result.IsError)
+	})
+
+	// Case 3: a name outside the permitted charset is refused before any lookup.
+	t.Run("rejects a malformed artifact name before any lookup", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, _ := buildMCPToolSession(t)
+
+		result := callMCPTool(t, session, "update_artifact", map[string]interface{}{
+			"workspace_name": "unit-test-ws",
+			"artifact_name":  "not a valid name",
+			"source_path":    models.WorkspaceMountPath + "/work/scan.json",
+		})
+		assert.True(result.IsError)
+		assert.Contains(mcpResultText(t, result), "update_artifact parameters are not valid")
+	})
+
+	// Case 4: the operator's refusal, such as a source file that is gone, is what the agent is
+	// told.
+	t.Run("surfaces an operator refusal", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateReady)
+		entry := mcpSampleArtifact(workspace.ID, "scan-json", nil)
+
+		expectMCPArtifactResolved(mocks, workspace, entry)
+		mocks.operator.EXPECT().
+			UpdateArtifact(mock.Anything, workspace, entry, mock.Anything, nil).
+			Return(models.ArtifactWithHead{}, artifactOpFailure(goutils.NewBadInputError(
+				"source file not found", nil, true,
+			))).
+			Once()
+
+		result := callMCPTool(t, session, "update_artifact", map[string]interface{}{
+			"workspace_name": workspace.Name,
+			"artifact_name":  entry.Name,
+			"source_path":    models.WorkspaceMountPath + "/work/gone.json",
 		})
 		assert.True(result.IsError)
 	})
@@ -771,12 +907,47 @@ func TestMCPDeleteArtifactTool(t *testing.T) {
 			Once()
 		mocks.artifacts.EXPECT().
 			GetArtifactByName(mock.Anything, workspace, "no-such-artifact", nil).
-			Return(models.Artifact{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
 			Once()
 
 		result := callMCPTool(t, session, "delete_artifact", map[string]interface{}{
 			"workspace_name": workspace.Name,
 			"artifact_name":  "no-such-artifact",
+		})
+		assert.True(result.IsError)
+	})
+
+	// Case 3: a name outside the permitted charset is refused before any lookup.
+	t.Run("rejects a malformed artifact name before any lookup", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, _ := buildMCPToolSession(t)
+
+		result := callMCPTool(t, session, "delete_artifact", map[string]interface{}{
+			"workspace_name": "unit-test-ws",
+			"artifact_name":  "not a valid name",
+		})
+		assert.True(result.IsError)
+		assert.Contains(mcpResultText(t, result), "delete_artifact parameters are not valid")
+	})
+
+	// Case 4: a persistence failure on the delete is a tool level refusal.
+	t.Run("surfaces a delete failure", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateReady)
+		entry := mcpSampleArtifact(workspace.ID, "report-tar", nil)
+
+		expectMCPArtifactResolved(mocks, workspace, entry)
+		mocks.artifacts.EXPECT().
+			DeleteArtifact(mock.Anything, entry.ID, nil).
+			Return(artifactDBFailure(goutils.NewSQLError("simulated", nil, true))).
+			Once()
+
+		result := callMCPTool(t, session, "delete_artifact", map[string]interface{}{
+			"workspace_name": workspace.Name,
+			"artifact_name":  entry.Name,
 		})
 		assert.True(result.IsError)
 	})
@@ -855,7 +1026,7 @@ func TestMCPRenameArtifactTool(t *testing.T) {
 			Once()
 		mocks.artifacts.EXPECT().
 			RenameArtifact(mock.Anything, entry.ID, "taken-name", nil).
-			Return(models.Artifact{}, artifactDBFailure(
+			Return(models.ArtifactWithHead{}, artifactDBFailure(
 				goutils.NewSQLError("unique constraint violated", nil, true),
 			)).
 			Once()
@@ -867,12 +1038,36 @@ func TestMCPRenameArtifactTool(t *testing.T) {
 		})
 		assert.True(result.IsError)
 	})
+
+	// Case 4: an unknown artifact is refused before the rename is issued.
+	t.Run("refuses an unknown artifact", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateReady)
+
+		mocks.workspaces.EXPECT().
+			GetWorkspaceByName(mock.Anything, workspace.Name, nil).
+			Return(workspace, 0, nil).
+			Once()
+		mocks.artifacts.EXPECT().
+			GetArtifactByName(mock.Anything, workspace, "no-such-artifact", nil).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
+			Once()
+
+		result := callMCPTool(t, session, "rename_artifact", map[string]interface{}{
+			"workspace_name": workspace.Name,
+			"artifact_name":  "no-such-artifact",
+			"new_name":       "new-name",
+		})
+		assert.True(result.IsError)
+	})
 }
 
 // expectMCPArtifactResolved arrange for a workspace name then an artifact name to resolve to
 // their entries.
 func expectMCPArtifactResolved(
-	mocks mcpToolMocks, workspace models.Workspace, entry models.Artifact,
+	mocks mcpToolMocks, workspace models.Workspace, entry models.ArtifactWithHead,
 ) {
 	mocks.workspaces.EXPECT().
 		GetWorkspaceByName(mock.Anything, workspace.Name, nil).
@@ -992,7 +1187,7 @@ func TestMCPReadTextArtifactTool(t *testing.T) {
 			Once()
 		mocks.artifacts.EXPECT().
 			GetArtifactByName(mock.Anything, workspace, "no-such-artifact", nil).
-			Return(models.Artifact{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
 			Once()
 
 		result := callMCPTool(t, session, "read_text_artifact", map[string]interface{}{
@@ -1124,7 +1319,7 @@ func TestMCPCreateTextArtifactTool(t *testing.T) {
 			Once()
 		mocks.artifacts.EXPECT().
 			CreateTextArtifact(mock.Anything, workspace, mock.Anything, "notes", mock.Anything, nil).
-			Return(models.Artifact{}, artifactMgrFailure(goutils.NewBadInputError(
+			Return(models.ArtifactWithHead{}, artifactMgrFailure(goutils.NewBadInputError(
 				"workspace already has an artifact named 'notes'", nil, true,
 			))).
 			Once()
@@ -1136,6 +1331,25 @@ func TestMCPCreateTextArtifactTool(t *testing.T) {
 		})
 		assert.True(result.IsError)
 		assert.Contains(mcpResultText(t, result), "already has an artifact named 'notes'")
+	})
+
+	// Case 5: an unknown workspace is refused before the manager is asked to create anything.
+	t.Run("refuses an unknown workspace before the manager", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+
+		mocks.workspaces.EXPECT().
+			GetWorkspaceByName(mock.Anything, "no-such-ws", nil).
+			Return(models.Workspace{}, 0, dbFailure(unknownWorkspace("no-such-ws"))).
+			Once()
+
+		result := callMCPTool(t, session, "create_text_artifact", map[string]interface{}{
+			"workspace_name": "no-such-ws",
+			"artifact_name":  "notes",
+			"content":        "hello\n",
+		})
+		assert.True(result.IsError)
 	})
 }
 
@@ -1241,7 +1455,7 @@ func TestMCPEditTextArtifactTool(t *testing.T) {
 		expectMCPArtifactResolved(mocks, workspace, entry)
 		mocks.artifacts.EXPECT().
 			EditTextArtifact(mock.Anything, entry.ID, mock.Anything, mock.Anything).
-			Return(models.Artifact{}, artifactMgrFailure(models.NewArtifactRevisionConflictError(
+			Return(models.ArtifactWithHead{}, artifactMgrFailure(models.NewArtifactRevisionConflictError(
 				"artifact is at revision 4, not the base revision 3",
 				goutils.NewConsistencyError("content changed", nil, false),
 				true,
@@ -1256,5 +1470,29 @@ func TestMCPEditTextArtifactTool(t *testing.T) {
 		})
 		assert.True(result.IsError)
 		assert.Contains(mcpResultText(t, result), "not the base revision 3")
+	})
+
+	// Case 5: an unknown artifact is refused before the manager is asked to edit anything.
+	t.Run("refuses an unknown artifact before the manager", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateReady)
+
+		mocks.workspaces.EXPECT().
+			GetWorkspaceByName(mock.Anything, workspace.Name, nil).
+			Return(workspace, 0, nil).
+			Once()
+		mocks.artifacts.EXPECT().
+			GetArtifactByName(mock.Anything, workspace, "no-such-artifact", nil).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
+			Once()
+
+		result := callMCPTool(t, session, "edit_text_artifact", map[string]interface{}{
+			"workspace_name": workspace.Name,
+			"artifact_name":  "no-such-artifact",
+			"edits":          []map[string]interface{}{{"old_text": "a", "new_text": "b"}},
+		})
+		assert.True(result.IsError)
 	})
 }

@@ -50,26 +50,37 @@ func expectVolumeSweep(
 		Once()
 }
 
-// expectStagingSweep arrange the staging reap over the whole bucket at the iteration's instant.
+// expectStagingSweep arrange the staging reap at the iteration's instant.
 //
-// The timestamp and the nil scope are matched exactly rather than waved through: an iteration
-// that reached for its own clock, or that quietly narrowed to one workspace, would fail here.
+// The timestamp is matched exactly rather than waved through: an iteration that reached for its
+// own clock would fail here.
 func expectStagingSweep(
 	manager *mockmaintenance.Manager, report maintenance.StagingReapReport, err error,
 ) {
 	manager.EXPECT().
-		DeleteOrphanedStagingObjects(mock.Anything, unitTestIterationTime, (*string)(nil)).
+		DeleteOrphanedStagingObjects(mock.Anything, unitTestIterationTime).
 		Return(report, err).
 		Once()
 }
 
-// expectStorageSweep arrange the storage reconciliation over the whole bucket at the iteration's
+// expectUnreferencedSweep arrange the unreferenced storage object sweep at the iteration's
 // instant, matched as exactly as the staging one.
+func expectUnreferencedSweep(
+	manager *mockmaintenance.Manager, report maintenance.UnreferencedObjectReapReport, err error,
+) {
+	manager.EXPECT().
+		DeleteUnreferencedStorageObjects(mock.Anything, unitTestIterationTime).
+		Return(report, err).
+		Once()
+}
+
+// expectStorageSweep arrange the storage reconciliation at the iteration's instant, matched as
+// exactly as the staging one.
 func expectStorageSweep(
 	manager *mockmaintenance.Manager, report maintenance.StorageReconcileReport, err error,
 ) {
 	manager.EXPECT().
-		ReconcileStorageObjects(mock.Anything, unitTestIterationTime, (*string)(nil)).
+		ReconcileStorageObjects(mock.Anything, unitTestIterationTime).
 		Return(report, err).
 		Once()
 }
@@ -105,9 +116,9 @@ func aggregatedDatabaseFailure() error {
 	return models.NewMaintenanceError(
 		"failed to fully reconcile the 12 storage objects examined",
 		errors.Join(
-			goutils.NewObjectStoreError("failed to delete s3://bucket/store/ws/a", nil, true),
+			goutils.NewObjectStoreError("failed to delete s3://bucket/store/a", nil, true),
 			goutils.NewPersistenceError(
-				"failed to quarantine artifact 01J",
+				"failed to remove missing storage object 01J",
 				goutils.NewSQLError("database is locked", nil, true),
 				true,
 			),
@@ -162,7 +173,7 @@ func TestPerformMaintenance(t *testing.T) {
 	log.SetLevel(log.DebugLevel)
 	utCtx := context.Background()
 
-	// Case 1: the happy path. All three reconciliations run, and the iteration reports that the
+	// Case 1: the happy path. All four reconciliations run, and the iteration reports that the
 	// loop should keep going.
 	t.Run("runs every sweep and continues", func(t *testing.T) {
 		assert := assert.New(t)
@@ -171,29 +182,29 @@ func TestPerformMaintenance(t *testing.T) {
 
 		expectVolumeSweep(manager, maintenance.VolumeStateSyncReport{Examined: 3}, nil)
 		expectStagingSweep(manager, maintenance.StagingReapReport{Examined: 7, Deleted: 2}, nil)
+		expectUnreferencedSweep(
+			manager, maintenance.UnreferencedObjectReapReport{Examined: 4, Deleted: 1}, nil,
+		)
 		expectStorageSweep(manager, maintenance.StorageReconcileReport{Examined: 9}, nil)
 
 		assert.Nil(operator.PerformMaintenance(utCtx, unitTestIterationTime))
 	})
 
-	// Case 2: the timestamp the caller supplied is the one both object sweeps are judged by -
-	// asserted by the exact match the two helpers arrange, since an iteration reading its own
-	// clock would not produce this value. One instant for the whole pass is what stops an
-	// object's fate depending on how far into a long sweep it was reached.
-	//
-	// The scope is nil in both, too: the periodic iteration sweeps the whole bucket, and the
-	// per-workspace form exists for the on-demand endpoint rather than for this.
-	t.Run("judges both object sweeps by the timestamp it was given", func(t *testing.T) {
+	// Case 2: the timestamp the caller supplied is the one every object sweep is judged by -
+	// asserted by the exact match the helpers arrange, since an iteration reading its own clock
+	// would not produce this value. One instant for the whole pass is what stops an object's fate
+	// depending on how far into a long sweep it was reached.
+	t.Run("judges every object sweep by the timestamp it was given", func(t *testing.T) {
 		assert := assert.New(t)
 
 		operator, manager := newUnitTestOperator(t)
 
-		var stagingAt, storageAt time.Time
+		var stagingAt, unreferencedAt, storageAt time.Time
 		expectVolumeSweep(manager, maintenance.VolumeStateSyncReport{}, nil)
 		manager.EXPECT().
-			DeleteOrphanedStagingObjects(mock.Anything, unitTestIterationTime, (*string)(nil)).
+			DeleteOrphanedStagingObjects(mock.Anything, unitTestIterationTime).
 			RunAndReturn(
-				func(_ context.Context, ts time.Time, _ *string) (
+				func(_ context.Context, ts time.Time) (
 					maintenance.StagingReapReport, error,
 				) {
 					stagingAt = ts
@@ -202,9 +213,20 @@ func TestPerformMaintenance(t *testing.T) {
 			).
 			Once()
 		manager.EXPECT().
-			ReconcileStorageObjects(mock.Anything, unitTestIterationTime, (*string)(nil)).
+			DeleteUnreferencedStorageObjects(mock.Anything, unitTestIterationTime).
 			RunAndReturn(
-				func(_ context.Context, ts time.Time, _ *string) (
+				func(_ context.Context, ts time.Time) (
+					maintenance.UnreferencedObjectReapReport, error,
+				) {
+					unreferencedAt = ts
+					return maintenance.UnreferencedObjectReapReport{}, nil
+				},
+			).
+			Once()
+		manager.EXPECT().
+			ReconcileStorageObjects(mock.Anything, unitTestIterationTime).
+			RunAndReturn(
+				func(_ context.Context, ts time.Time) (
 					maintenance.StorageReconcileReport, error,
 				) {
 					storageAt = ts
@@ -215,6 +237,7 @@ func TestPerformMaintenance(t *testing.T) {
 
 		assert.Nil(operator.PerformMaintenance(utCtx, unitTestIterationTime))
 		assert.Equal(unitTestIterationTime, stagingAt)
+		assert.Equal(stagingAt, unreferencedAt)
 		assert.Equal(stagingAt, storageAt)
 	})
 
@@ -236,7 +259,7 @@ func TestPerformMaintenance(t *testing.T) {
 		assert.True(errors.As(err, &validationErr))
 	})
 
-	// Case 4: an object store fault in the first sweep withholds neither of the others, and the
+	// Case 4: a docker fault in the first sweep withholds none of the others, and the
 	// loop is told to continue. The sweeps answer to different external systems - the volume
 	// sweep never touches the store, and the staging sweep never touches the database - so
 	// there is nothing about one failing that makes another's work unsafe or pointless.
@@ -253,14 +276,15 @@ func TestPerformMaintenance(t *testing.T) {
 			),
 		)
 		expectStagingSweep(manager, maintenance.StagingReapReport{}, nil)
+		expectUnreferencedSweep(manager, maintenance.UnreferencedObjectReapReport{}, nil)
 		expectStorageSweep(manager, maintenance.StorageReconcileReport{}, nil)
 
 		assert.Nil(operator.PerformMaintenance(utCtx, unitTestIterationTime))
 	})
 
-	// Case 5: the same, one sweep later. The storage reconciliation is the sweep that actually
-	// reclaims and quarantines, so letting a staging fault withhold it would be the costliest
-	// version of this mistake.
+	// Case 5: the same, one sweep later. The storage sweeps are the ones that reclaim final
+	// objects and remove lost ones, so letting a staging fault withhold them would be the
+	// costliest version of this mistake.
 	t.Run("continues past a transient failure in the staging sweep", func(t *testing.T) {
 		assert := assert.New(t)
 
@@ -268,12 +292,30 @@ func TestPerformMaintenance(t *testing.T) {
 
 		expectVolumeSweep(manager, maintenance.VolumeStateSyncReport{}, nil)
 		expectStagingSweep(manager, maintenance.StagingReapReport{}, transientFailure())
+		expectUnreferencedSweep(manager, maintenance.UnreferencedObjectReapReport{}, nil)
 		expectStorageSweep(manager, maintenance.StorageReconcileReport{}, nil)
 
 		assert.Nil(operator.PerformMaintenance(utCtx, unitTestIterationTime))
 	})
 
-	// Case 6: a failure in the last sweep still leaves the loop running, since nothing about it
+	// Case 6: the same for the unreferenced sweep. The reconcile still runs, and reclaims any
+	// bytes the failed sweep left behind.
+	t.Run("continues past a transient failure in the unreferenced sweep", func(t *testing.T) {
+		assert := assert.New(t)
+
+		operator, manager := newUnitTestOperator(t)
+
+		expectVolumeSweep(manager, maintenance.VolumeStateSyncReport{}, nil)
+		expectStagingSweep(manager, maintenance.StagingReapReport{}, nil)
+		expectUnreferencedSweep(
+			manager, maintenance.UnreferencedObjectReapReport{}, transientFailure(),
+		)
+		expectStorageSweep(manager, maintenance.StorageReconcileReport{}, nil)
+
+		assert.Nil(operator.PerformMaintenance(utCtx, unitTestIterationTime))
+	})
+
+	// Case 7: a failure in the last sweep still leaves the loop running, since nothing about it
 	// is more fatal for arriving last.
 	t.Run("continues past a transient failure in the storage sweep", func(t *testing.T) {
 		assert := assert.New(t)
@@ -282,13 +324,14 @@ func TestPerformMaintenance(t *testing.T) {
 
 		expectVolumeSweep(manager, maintenance.VolumeStateSyncReport{}, nil)
 		expectStagingSweep(manager, maintenance.StagingReapReport{}, nil)
+		expectUnreferencedSweep(manager, maintenance.UnreferencedObjectReapReport{}, nil)
 		expectStorageSweep(manager, maintenance.StorageReconcileReport{}, transientFailure())
 
 		assert.Nil(operator.PerformMaintenance(utCtx, unitTestIterationTime))
 	})
 
-	// Case 7: cairn's own database failing halts the iteration where it stands. Neither object
-	// sweep is arranged, so either one running fails the case.
+	// Case 8: cairn's own database failing halts the iteration where it stands. No object sweep
+	// is arranged, so any one running fails the case.
 	//
 	// The error comes back as the sweep built it rather than re-wrapped, which is what lets the
 	// loop above render the origin it halted on.
@@ -308,7 +351,7 @@ func TestPerformMaintenance(t *testing.T) {
 		assert.NotEmpty(goutils.AllDeepestErrorsWithTrace(err))
 	})
 
-	// Case 8: the shape a sweep actually produces. A sweep collects its per-item failures and
+	// Case 9: the shape a sweep actually produces. A sweep collects its per-item failures and
 	// joins them, so the `SQLError` is reachable only by crossing a node that unwraps to a list
 	// rather than to a single error.
 	//
@@ -322,6 +365,7 @@ func TestPerformMaintenance(t *testing.T) {
 
 		expectVolumeSweep(manager, maintenance.VolumeStateSyncReport{}, nil)
 		expectStagingSweep(manager, maintenance.StagingReapReport{}, nil)
+		expectUnreferencedSweep(manager, maintenance.UnreferencedObjectReapReport{}, nil)
 
 		failure := aggregatedDatabaseFailure()
 		expectStorageSweep(manager, maintenance.StorageReconcileReport{Examined: 12}, failure)
@@ -336,10 +380,10 @@ func TestPerformMaintenance(t *testing.T) {
 		assert.Len(goutils.AllDeepestErrorsWithTrace(err), 2)
 	})
 
-	// Case 9: a database failure mid-iteration withholds the sweeps after it, not just the
-	// return value. The storage reconciliation is the one that deletes objects and quarantines
-	// entries - running it against a database that just failed to answer is exactly what
-	// halting is meant to prevent.
+	// Case 10: a database failure mid-iteration withholds the sweeps after it, not just the
+	// return value. The storage sweeps are the ones that delete objects and remove entries -
+	// running them against a database that just failed to answer is exactly what halting is
+	// meant to prevent.
 	t.Run("halts before the sweeps that follow the failure", func(t *testing.T) {
 		assert := assert.New(t)
 
@@ -355,6 +399,40 @@ func TestPerformMaintenance(t *testing.T) {
 		expectStagingSweep(manager, maintenance.StagingReapReport{}, failure)
 
 		assert.Equal(failure, operator.PerformMaintenance(utCtx, unitTestIterationTime))
+	})
+
+	// Case 11: the unreferenced sweep runs before the storage reconcile, so the reconcile works on
+	// what is left: it never reads an entry the sweep removed, and it reclaims bytes the sweep
+	// failed to delete.
+	t.Run("runs the unreferenced sweep before the storage reconcile", func(t *testing.T) {
+		assert := assert.New(t)
+
+		operator, manager := newUnitTestOperator(t)
+
+		var order []string
+		expectVolumeSweep(manager, maintenance.VolumeStateSyncReport{}, nil)
+		expectStagingSweep(manager, maintenance.StagingReapReport{}, nil)
+		manager.EXPECT().
+			DeleteUnreferencedStorageObjects(mock.Anything, unitTestIterationTime).
+			RunAndReturn(
+				func(context.Context, time.Time) (maintenance.UnreferencedObjectReapReport, error) {
+					order = append(order, "unreferenced")
+					return maintenance.UnreferencedObjectReapReport{}, nil
+				},
+			).
+			Once()
+		manager.EXPECT().
+			ReconcileStorageObjects(mock.Anything, unitTestIterationTime).
+			RunAndReturn(
+				func(context.Context, time.Time) (maintenance.StorageReconcileReport, error) {
+					order = append(order, "reconcile")
+					return maintenance.StorageReconcileReport{}, nil
+				},
+			).
+			Once()
+
+		assert.Nil(operator.PerformMaintenance(utCtx, unitTestIterationTime))
+		assert.Equal([]string{"unreferenced", "reconcile"}, order)
 	})
 }
 

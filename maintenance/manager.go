@@ -59,10 +59,30 @@ type StagingReapReport struct {
 }
 
 /*
-StorageReconcileReport what one storage-object reconciliation observed, reclaimed, and flagged
-(see DESIGN §8.2.1 items 2 and 3).
+UnreferencedObjectReapReport what one sweep of the storage objects no artifact version uses
+observed and removed (see DESIGN §8.2.1 item 4).
 
-Objects are counted; quarantined artifacts are named. Each of the latter is a distinct
+Objects are counted rather than named, as for staging objects: removing them is routine
+cleanup, not an incident.
+*/
+type UnreferencedObjectReapReport struct {
+	// Examined number of storage objects read that no artifact version uses
+	Examined int
+
+	// Deleted number of storage objects whose entry was removed. Their bytes were deleted too,
+	// unless that delete failed; the reconciliation then reclaims them as an unclaimed object.
+	Deleted int
+
+	// Retained number of storage objects left in place: still inside the grace window, used by
+	// a new version before the delete, or whose entry delete failed
+	Retained int
+}
+
+/*
+StorageReconcileReport what one storage-object reconciliation observed, reclaimed, and found
+missing (see DESIGN §8.2.1 items 2 and 3).
+
+Objects are counted; missing storage objects are named. Each of the latter is a distinct
 data-loss incident an operator has to act on, and the set is bounded by the row count rather
 than by the size of the bucket.
 */
@@ -77,9 +97,9 @@ type StorageReconcileReport struct {
 	// grace window, or because their age could not be established
 	Retained int
 
-	// FlaggedMissing IDs of the artifacts quarantined as `MISSING_OBJECT`, whose backing object
-	// the store did not have
-	FlaggedMissing []string
+	// MissingObjects IDs of the storage objects the store did not have, whose entries this
+	// reconcile removed. The artifact versions that used them now have no object.
+	MissingObjects []string
 }
 
 // Manager system maintenance manager
@@ -108,6 +128,8 @@ type Manager interface {
 		DeleteOrphanedStagingObjects reclaim the staging objects left behind by uploads that
 		aborted before their best-effort cleanup (see DESIGN §8.2.1 item 1).
 
+		The sweep always covers the whole staging prefix, so every workspace's staging objects.
+
 		A staging key never maps to an artifact entry by construction (see DESIGN §8.1), so
 		there is nothing to join against - every staging object is unassociated, and age alone
 		decides whether it is still in flight or abandoned. Nothing here reads the persistence
@@ -124,50 +146,81 @@ type Manager interface {
 			@param timestamp time.Time - the current timestamp, which the grace window is
 			    measured back from. Taken rather than read so one instant judges every object
 			    the sweep sees, however long the sweep runs for.
-			@param workspaceID *string - optionally, confine the sweep to one workspace's
-			    staging key namespace; nil sweeps every workspace's
 			@returns what the sweep observed and reclaimed
 	*/
 	DeleteOrphanedStagingObjects(
-		ctx context.Context, timestamp time.Time, workspaceID *string,
+		ctx context.Context, timestamp time.Time,
 	) (StagingReapReport, error)
 
 	/*
-		ReconcileStorageObjects settle the artifact entries against the objects backing them,
-		in both directions (see DESIGN §8.2.1 items 2 and 3).
+		DeleteUnreferencedStorageObjects remove the storage objects no artifact version uses,
+		once they have aged out (see DESIGN §8.2.1 item 4).
 
-		This is the sole object-deleter in the system. Deleting an artifact or a workspace is a
-		plain row delete that leaves the object untouched (see DESIGN §4.1), so a freed object
-		only ever reaches reclamation through here.
+		A storage object stays after the versions that used it are pruned or deleted with their
+		artifact. This removes it: its entry first, then its bytes. It always covers the whole
+		store prefix.
+
+		The age counts from when the entry was written, not from when its last version went. An
+		entry never changes after it is written, so there is no later time to count from.
+
+		The entry goes first, through the routine delete, which is refused while a version uses
+		the object. Once the entry is gone, no version can point at the object, and a new upload
+		of the same content copies to a new key. So the bytes belong to no one and can go. If
+		deleting them fails, they are left with no entry, and `ReconcileStorageObjects`
+		reclaims them as an unclaimed object.
+
+		Each removal is applied independently, so one that fails does not withhold the others.
+		The returned report therefore describes what actually landed even when the error is
+		non-nil.
+
+			@param ctx context.Context - execution context
+			@param timestamp time.Time - the current timestamp, which the grace window is
+			    measured back from. Taken rather than read so one instant judges every entry
+			    the sweep sees, however long the sweep runs for.
+			@returns what the sweep observed and removed
+	*/
+	DeleteUnreferencedStorageObjects(
+		ctx context.Context, timestamp time.Time,
+	) (UnreferencedObjectReapReport, error)
+
+	/*
+		ReconcileStorageObjects settle the storage object entries against the objects in the
+		store, in both directions (see DESIGN §8.2.1 items 2 and 3).
+
+		With the staging and unreferenced object sweeps, this is the only place an object is
+		deleted. Deleting an artifact or a workspace is a plain row delete that leaves every
+		object untouched (see DESIGN §4.1).
+
+		It always covers the whole store prefix. A storage object can be shared by artifacts in
+		different workspaces, so its key carries no workspace ID, and there is no smaller unit to
+		reconcile.
 
 		Both directions fall out of one pass over the entries, which is why they are not
 		separate calls - asking the same question twice would scan the store twice to learn the
 		same thing:
 
-		  - An object no entry references, aged past the grace window, is reclaimed. The window
-		    is load-bearing: because a purge removes the row first, every freed object transits
-		    through unassociated, and so does every in-flight upload during the copy -> insert
-		    gap. The window is the only thing separating the two.
-		  - A `RECORDED` entry the store had no object for is quarantined as `MISSING_OBJECT`.
-		    An entry is only ever inserted after its object copy completes, so this can only
-		    mean the object vanished afterward - a data-loss signal rather than routine garbage.
-		    It is deliberately not remediated: the row is preserved as evidence and an operator
-		    decides what to do with it (see DESIGN §2.2.1).
+		  - An object no storage object entry names, aged past the grace window, is reclaimed.
+		    The window is load-bearing: every in-flight upload is in the store without an entry
+		    during the copy -> insert gap, and so is a copy whose content turned out to be
+		    stored already. The window is what keeps the first from being taken for the second.
+		  - A storage object entry the store had no object for is removed with
+		    `DeleteMissingStorageObject`. An entry is only ever inserted after its object copy
+		    completes, so this can only mean the object vanished afterward - a data-loss signal
+		    rather than routine garbage. The versions that used the object stay, with no
+		    object, as the record of the loss (see DESIGN §2.2.1).
 
-		Reclamations and quarantines are applied independently, so one that fails does not
+		Reclamations and removals are applied independently, so one that fails does not
 		withhold the others. The returned report therefore describes what actually landed even
 		when the error is non-nil.
 
 			@param ctx context.Context - execution context
 			@param timestamp time.Time - the current timestamp, which the grace window is
 			    measured back from. Taken rather than read so one instant gates both the
-			    reclamations and the quarantines, however long the reconciliation runs for.
-			@param workspaceID *string - optionally, confine the reconciliation to one
-			    workspace's entries and storage key namespace; nil reconciles every workspace's
-			@returns what the reconciliation observed, reclaimed, and flagged
+			    reclamations and the removals, however long the reconciliation runs for.
+			@returns what the reconciliation observed, reclaimed, and found missing
 	*/
 	ReconcileStorageObjects(
-		ctx context.Context, timestamp time.Time, workspaceID *string,
+		ctx context.Context, timestamp time.Time,
 	) (StorageReconcileReport, error)
 }
 

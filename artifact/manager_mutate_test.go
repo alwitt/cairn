@@ -35,15 +35,20 @@ func TestManagerRenameArtifact(t *testing.T) {
 
 		mockDatabase := mockdb.NewDatabase(t)
 		// The pre-read, which supplies the workspace that scopes the uniqueness check.
-		mockDatabase.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(entry, nil).Once()
+		mockDatabase.EXPECT().
+			GetArtifact(mock.Anything, entry.ID).
+			Return(entry.Artifact, nil).
+			Once()
 		mockDatabase.EXPECT().
 			GetArtifactByName(mock.Anything, workspace.ID, newName).
 			Return(models.Artifact{}, artifactNameFreeError(workspace.ID, newName)).
 			Once()
 		mockDatabase.EXPECT().UpdateArtifactName(mock.Anything, entry.ID, newName).Return(nil).Once()
-		// Registered after the pre-read and matching the same arguments: testify hands out
-		// same-argument expectations in registration order, so this one answers the read-back.
-		mockDatabase.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(renamed, nil).Once()
+		// The read-back, which returns the artifact with its HEAD.
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(renamed, nil).
+			Once()
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -59,8 +64,10 @@ func TestManagerRenameArtifact(t *testing.T) {
 		// having to re-fetch.
 		assert.Equal(renamed, got)
 		assert.Equal(newName, got.Name)
-		// The rename leaves the backing object exactly where it was.
-		assert.Equal(entry.ObjectKey, got.ObjectKey)
+		// The rename adds no version: the HEAD, and the object holding its bytes, stay as they
+		// were.
+		assert.Equal(entry.Head, got.Head)
+		assert.Equal(entry.HeadObject, got.HeadObject)
 	})
 
 	t.Run("renames within an active session", func(t *testing.T) {
@@ -75,7 +82,10 @@ func TestManagerRenameArtifact(t *testing.T) {
 		renamed.Name = newName
 
 		activeSession := mockdb.NewDatabase(t)
-		activeSession.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(entry, nil).Once()
+		activeSession.EXPECT().
+			GetArtifact(mock.Anything, entry.ID).
+			Return(entry.Artifact, nil).
+			Once()
 		activeSession.EXPECT().
 			GetArtifactByName(mock.Anything, workspace.ID, newName).
 			Return(models.Artifact{}, artifactNameFreeError(workspace.ID, newName)).
@@ -84,7 +94,10 @@ func TestManagerRenameArtifact(t *testing.T) {
 			UpdateArtifactName(mock.Anything, entry.ID, newName).
 			Return(nil).
 			Once()
-		activeSession.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(renamed, nil).Once()
+		activeSession.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(renamed, nil).
+			Once()
 
 		// No UseDatabaseInTransaction expectation: with an active session the manager must
 		// reuse the caller's transaction, so the name check, the write, and its read-back all
@@ -107,10 +120,13 @@ func TestManagerRenameArtifact(t *testing.T) {
 		occupant := sampleArtifact(workspace, "taken")
 
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(entry, nil).Once()
+		mockDatabase.EXPECT().
+			GetArtifact(mock.Anything, entry.ID).
+			Return(entry.Artifact, nil).
+			Once()
 		mockDatabase.EXPECT().
 			GetArtifactByName(mock.Anything, workspace.ID, "taken").
-			Return(occupant, nil).
+			Return(occupant.Artifact, nil).
 			Once()
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
@@ -124,7 +140,7 @@ func TestManagerRenameArtifact(t *testing.T) {
 
 		assertBadInputError(assert, err)
 		assert.Contains(err.Error(), "already has an artifact named 'taken'")
-		assert.Equal(models.Artifact{}, got)
+		assert.Equal(models.ArtifactWithHead{}, got)
 	})
 
 	t.Run("treats a rename to the current name as a no-op", func(t *testing.T) {
@@ -135,20 +151,23 @@ func TestManagerRenameArtifact(t *testing.T) {
 		entry := sampleArtifact(workspace, "same-name")
 
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(entry, nil).Once()
+		mockDatabase.EXPECT().
+			GetArtifact(mock.Anything, entry.ID).
+			Return(entry.Artifact, nil).
+			Once()
 		// The lookup finds this very artifact. Comparing IDs is what separates that from a real
 		// collision: the row the index would clash with is the row being renamed, so there is
 		// nothing to clash with. Without the ID check this reports the artifact colliding with
 		// itself.
 		mockDatabase.EXPECT().
 			GetArtifactByName(mock.Anything, workspace.ID, "same-name").
-			Return(entry, nil).
+			Return(entry.Artifact, nil).
 			Once()
 		mockDatabase.EXPECT().
 			UpdateArtifactName(mock.Anything, entry.ID, "same-name").
 			Return(nil).
 			Once()
-		mockDatabase.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(entry, nil).Once()
+		mockDatabase.EXPECT().GetArtifactWithHead(mock.Anything, entry.ID).Return(entry, nil).Once()
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -169,7 +188,10 @@ func TestManagerRenameArtifact(t *testing.T) {
 		dbErr := fmt.Errorf("database is unreachable")
 
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(entry, nil).Once()
+		mockDatabase.EXPECT().
+			GetArtifact(mock.Anything, entry.ID).
+			Return(entry.Artifact, nil).
+			Once()
 		mockDatabase.EXPECT().
 			GetArtifactByName(mock.Anything, workspace.ID, "renamed").
 			Return(models.Artifact{}, dbErr).
@@ -185,7 +207,7 @@ func TestManagerRenameArtifact(t *testing.T) {
 		got, err := manager.RenameArtifact(context.Background(), entry.ID, "renamed", nil)
 
 		assertManagerPersistenceError(assert, err, dbErr)
-		assert.Equal(models.Artifact{}, got)
+		assert.Equal(models.ArtifactWithHead{}, got)
 	})
 
 	t.Run("surfaces a pre-read failure", func(t *testing.T) {
@@ -210,7 +232,7 @@ func TestManagerRenameArtifact(t *testing.T) {
 		got, err := manager.RenameArtifact(context.Background(), artifactID, "renamed", nil)
 
 		assertManagerPersistenceError(assert, err, dbErr)
-		assert.Equal(models.Artifact{}, got)
+		assert.Equal(models.ArtifactWithHead{}, got)
 	})
 
 	t.Run("surfaces a read back failure", func(t *testing.T) {
@@ -222,7 +244,10 @@ func TestManagerRenameArtifact(t *testing.T) {
 		dbErr := fmt.Errorf("artifact vanished")
 
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(entry, nil).Once()
+		mockDatabase.EXPECT().
+			GetArtifact(mock.Anything, entry.ID).
+			Return(entry.Artifact, nil).
+			Once()
 		mockDatabase.EXPECT().
 			GetArtifactByName(mock.Anything, workspace.ID, "renamed").
 			Return(models.Artifact{}, artifactNameFreeError(workspace.ID, "renamed")).
@@ -232,8 +257,8 @@ func TestManagerRenameArtifact(t *testing.T) {
 			Return(nil).
 			Once()
 		mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, entry.ID).
-			Return(models.Artifact{}, dbErr).
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(models.ArtifactWithHead{}, dbErr).
 			Once()
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
@@ -245,7 +270,7 @@ func TestManagerRenameArtifact(t *testing.T) {
 		got, err := manager.RenameArtifact(context.Background(), entry.ID, "renamed", nil)
 
 		assertManagerPersistenceError(assert, err, dbErr)
-		assert.Equal(models.Artifact{}, got)
+		assert.Equal(models.ArtifactWithHead{}, got)
 	})
 }
 
@@ -285,7 +310,10 @@ func TestManagerUpdateArtifactDescription(t *testing.T) {
 			UpdateArtifactDescription(mock.Anything, entry.ID, &newDescription).
 			Return(nil).
 			Once()
-		mockDatabase.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(updated, nil).Once()
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(updated, nil).
+			Once()
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -320,7 +348,10 @@ func TestManagerUpdateArtifactDescription(t *testing.T) {
 			UpdateArtifactDescription(mock.Anything, entry.ID, (*string)(nil)).
 			Return(nil).
 			Once()
-		mockDatabase.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(cleared, nil).Once()
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(cleared, nil).
+			Once()
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -348,7 +379,10 @@ func TestManagerUpdateArtifactDescription(t *testing.T) {
 			UpdateArtifactDescription(mock.Anything, entry.ID, &newDescription).
 			Return(nil).
 			Once()
-		activeSession.EXPECT().GetArtifact(mock.Anything, entry.ID).Return(updated, nil).Once()
+		activeSession.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(updated, nil).
+			Once()
 
 		// No UseDatabaseInTransaction expectation: the caller's transaction must be reused.
 		got, err := manager.UpdateArtifactDescription(
@@ -376,11 +410,12 @@ func TestManagerUpdateArtifactDescription(t *testing.T) {
 			RunAndReturn(runTxForManager(mockDatabase)).
 			Once()
 
-		// No GetArtifact expectation: the read-back is reached only after a successful write.
+		// No GetArtifactWithHead expectation: the read-back is reached only after a successful
+		// write.
 		got, err := manager.UpdateArtifactDescription(context.Background(), artifactID, nil, nil)
 
 		assertManagerPersistenceError(assert, err, dbErr)
-		assert.Equal(models.Artifact{}, got)
+		assert.Equal(models.ArtifactWithHead{}, got)
 	})
 
 	t.Run("surfaces a read back failure", func(t *testing.T) {
@@ -397,8 +432,8 @@ func TestManagerUpdateArtifactDescription(t *testing.T) {
 			Return(nil).
 			Once()
 		mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, artifactID).
-			Return(models.Artifact{}, dbErr).
+			GetArtifactWithHead(mock.Anything, artifactID).
+			Return(models.ArtifactWithHead{}, dbErr).
 			Once()
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
@@ -410,15 +445,375 @@ func TestManagerUpdateArtifactDescription(t *testing.T) {
 		)
 
 		assertManagerPersistenceError(assert, err, dbErr)
-		assert.Equal(models.Artifact{}, got)
+		assert.Equal(models.ArtifactWithHead{}, got)
+	})
+}
+
+// ======================================================================================
+// UpdateArtifactVersionLimit
+
+// TestManagerUpdateArtifactVersionLimit validates setting and removing an artifact's version
+// limit, and the read-back which turns the write into the returned entry.
+func TestManagerUpdateArtifactVersionLimit(t *testing.T) {
+	log.SetLevel(log.DebugLevel)
+
+	t.Run("sets the limit and returns the updated entry", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		entry := sampleArtifact(sampleWorkspace("test-workspace"), "limited")
+		maxVersions := 3
+
+		updated := entry
+		updated.MaxVersions = &maxVersions
+
+		mockDatabase := mockdb.NewDatabase(t)
+		mockDatabase.EXPECT().
+			UpdateArtifactVersionLimit(mock.Anything, entry.ID, &maxVersions).
+			Return(nil).
+			Once()
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(updated, nil).
+			Once()
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+
+		// No object store expectations: a version limit change is metadata only.
+		got, err := manager.UpdateArtifactVersionLimit(
+			context.Background(), entry.ID, &maxVersions, nil,
+		)
+
+		assert.Nil(err)
+		assert.Equal(updated, got)
+		if assert.NotNil(got.MaxVersions) {
+			assert.Equal(maxVersions, *got.MaxVersions)
+		}
+	})
+
+	t.Run("removes the limit when passed nil", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		existing := 5
+		entry := sampleArtifact(sampleWorkspace("test-workspace"), "limited")
+		entry.MaxVersions = &existing
+
+		unlimited := entry
+		unlimited.MaxVersions = nil
+
+		// A nil limit is passed straight through rather than being treated as "no change" -
+		// removing the limit is a legitimate update.
+		mockDatabase := mockdb.NewDatabase(t)
+		mockDatabase.EXPECT().
+			UpdateArtifactVersionLimit(mock.Anything, entry.ID, (*int)(nil)).
+			Return(nil).
+			Once()
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(unlimited, nil).
+			Once()
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+
+		got, err := manager.UpdateArtifactVersionLimit(context.Background(), entry.ID, nil, nil)
+
+		assert.Nil(err)
+		assert.Nil(got.MaxVersions)
+	})
+
+	t.Run("updates within an active session", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, _ := newUnitTestManager(t)
+
+		entry := sampleArtifact(sampleWorkspace("test-workspace"), "in-session")
+		maxVersions := 2
+
+		activeSession := mockdb.NewDatabase(t)
+		activeSession.EXPECT().
+			UpdateArtifactVersionLimit(mock.Anything, entry.ID, &maxVersions).
+			Return(nil).
+			Once()
+		activeSession.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(entry, nil).
+			Once()
+
+		// No UseDatabaseInTransaction expectation: the caller's transaction must be reused.
+		got, err := manager.UpdateArtifactVersionLimit(
+			context.Background(), entry.ID, &maxVersions, activeSession,
+		)
+
+		assert.Nil(err)
+		assert.Equal(entry, got)
+	})
+
+	t.Run("surfaces an invalid limit", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		artifactID := ulid.Make().String()
+		maxVersions := 0
+		refusal := goutils.NewValidationError("limit must be at least 1", nil, true)
+
+		mockDatabase := mockdb.NewDatabase(t)
+		mockDatabase.EXPECT().
+			UpdateArtifactVersionLimit(mock.Anything, artifactID, &maxVersions).
+			Return(refusal).
+			Once()
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+
+		// No GetArtifactWithHead expectation: the read-back is reached only after a successful
+		// write.
+		got, err := manager.UpdateArtifactVersionLimit(
+			context.Background(), artifactID, &maxVersions, nil,
+		)
+
+		assertManagerPersistenceError(assert, err, refusal)
+		assertManagerErrorOfKind[goutils.ValidationError](assert, err)
+		assert.Equal(models.ArtifactWithHead{}, got)
+	})
+
+	t.Run("surfaces a read back failure", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		artifactID := ulid.Make().String()
+		dbErr := fmt.Errorf("artifact vanished")
+
+		mockDatabase := mockdb.NewDatabase(t)
+		mockDatabase.EXPECT().
+			UpdateArtifactVersionLimit(mock.Anything, artifactID, (*int)(nil)).
+			Return(nil).
+			Once()
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, artifactID).
+			Return(models.ArtifactWithHead{}, dbErr).
+			Once()
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+
+		got, err := manager.UpdateArtifactVersionLimit(context.Background(), artifactID, nil, nil)
+
+		assertManagerPersistenceError(assert, err, dbErr)
+		assert.Equal(models.ArtifactWithHead{}, got)
+	})
+}
+
+// ======================================================================================
+// MoveArtifactHead
+
+// TestManagerMoveArtifactHead validates moving HEAD to an existing version, the read-back which
+// turns the move into the returned entry, and that a refused move surfaces its kind.
+func TestManagerMoveArtifactHead(t *testing.T) {
+	log.SetLevel(log.DebugLevel)
+
+	t.Run("moves HEAD and returns the updated entry", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		entry := sampleArtifact(sampleWorkspace("test-workspace"), "versioned")
+		target := sampleVersion(entry)
+
+		moved := entry
+		moved.CurrentVersionID = target.ID
+		moved.Revision = entry.Revision + 1
+		moved.Head = target.ArtifactVersion
+		moved.HeadObject = target.Object
+
+		mockDatabase := mockdb.NewDatabase(t)
+		mockDatabase.EXPECT().
+			MoveArtifactHead(mock.Anything, entry.ID, target.ID, (*int64)(nil)).
+			Return(nil).
+			Once()
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(moved, nil).
+			Once()
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+
+		// No object store expectations: the version's object already exists.
+		got, err := manager.MoveArtifactHead(context.Background(), entry.ID, target.ID, nil, nil)
+
+		assert.Nil(err)
+		assert.Equal(moved, got)
+	})
+
+	t.Run("passes the expected revision through", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		entry := sampleArtifact(sampleWorkspace("test-workspace"), "guarded")
+		target := sampleVersion(entry)
+		expectedRevision := int64(3)
+
+		mockDatabase := mockdb.NewDatabase(t)
+		mockDatabase.EXPECT().
+			MoveArtifactHead(
+				mock.Anything, entry.ID, target.ID,
+				mock.MatchedBy(func(got *int64) bool {
+					return got != nil && *got == expectedRevision
+				}),
+			).
+			Return(nil).
+			Once()
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(entry, nil).
+			Once()
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+
+		_, err := manager.MoveArtifactHead(
+			context.Background(), entry.ID, target.ID, &expectedRevision, nil,
+		)
+
+		assert.Nil(err)
+	})
+
+	t.Run("moves within an active session", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, _ := newUnitTestManager(t)
+
+		entry := sampleArtifact(sampleWorkspace("test-workspace"), "in-session")
+		target := sampleVersion(entry)
+
+		activeSession := mockdb.NewDatabase(t)
+		activeSession.EXPECT().
+			MoveArtifactHead(mock.Anything, entry.ID, target.ID, (*int64)(nil)).
+			Return(nil).
+			Once()
+		activeSession.EXPECT().
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(entry, nil).
+			Once()
+
+		// No UseDatabaseInTransaction expectation: the caller's transaction must be reused.
+		got, err := manager.MoveArtifactHead(
+			context.Background(), entry.ID, target.ID, nil, activeSession,
+		)
+
+		assert.Nil(err)
+		assert.Equal(entry, got)
+	})
+
+	// arrangeRefusedMove arrange a move the persistence layer refuses with the given error
+	arrangeRefusedMove := func(
+		t *testing.T, mocks unitTestManagerMocks, artifactID, versionID string, refusal error,
+	) {
+		mockDatabase := mockdb.NewDatabase(t)
+		mockDatabase.EXPECT().
+			MoveArtifactHead(mock.Anything, artifactID, versionID, mock.Anything).
+			Return(refusal).
+			Once()
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+	}
+
+	t.Run("surfaces another artifact's version as not found", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		artifactID := ulid.Make().String()
+		versionID := ulid.Make().String()
+		refusal := goutils.NewNotFoundError("artifact has no such version", nil, true)
+		arrangeRefusedMove(t, mocks, artifactID, versionID, refusal)
+
+		// No GetArtifactWithHead expectation: the read-back is reached only after a move.
+		got, err := manager.MoveArtifactHead(context.Background(), artifactID, versionID, nil, nil)
+
+		assertManagerPersistenceError(assert, err, refusal)
+		assertManagerErrorOfKind[goutils.NotFoundError](assert, err)
+		assert.Equal(models.ArtifactWithHead{}, got)
+	})
+
+	t.Run("surfaces a version whose bytes were lost", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		artifactID := ulid.Make().String()
+		versionID := ulid.Make().String()
+		refusal := goutils.NewConsistencyError("version lost its bytes", nil, true)
+		arrangeRefusedMove(t, mocks, artifactID, versionID, refusal)
+
+		got, err := manager.MoveArtifactHead(context.Background(), artifactID, versionID, nil, nil)
+
+		assertManagerPersistenceError(assert, err, refusal)
+		assertManagerErrorOfKind[goutils.ConsistencyError](assert, err)
+		assert.Equal(models.ArtifactWithHead{}, got)
+	})
+
+	t.Run("surfaces a revision conflict", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		artifactID := ulid.Make().String()
+		versionID := ulid.Make().String()
+		expectedRevision := int64(2)
+		refusal := models.NewArtifactRevisionConflictError(
+			"artifact is at revision 3, not 2", nil, true,
+		)
+		arrangeRefusedMove(t, mocks, artifactID, versionID, refusal)
+
+		got, err := manager.MoveArtifactHead(
+			context.Background(), artifactID, versionID, &expectedRevision, nil,
+		)
+
+		assertManagerPersistenceError(assert, err, refusal)
+		assertManagerErrorOfKind[models.ArtifactRevisionConflictError](assert, err)
+		assert.Equal(models.ArtifactWithHead{}, got)
+	})
+
+	t.Run("surfaces a read back failure", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		artifactID := ulid.Make().String()
+		versionID := ulid.Make().String()
+		dbErr := fmt.Errorf("artifact vanished")
+
+		mockDatabase := mockdb.NewDatabase(t)
+		mockDatabase.EXPECT().
+			MoveArtifactHead(mock.Anything, artifactID, versionID, (*int64)(nil)).
+			Return(nil).
+			Once()
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, artifactID).
+			Return(models.ArtifactWithHead{}, dbErr).
+			Once()
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+
+		got, err := manager.MoveArtifactHead(context.Background(), artifactID, versionID, nil, nil)
+
+		assertManagerPersistenceError(assert, err, dbErr)
+		assert.Equal(models.ArtifactWithHead{}, got)
 	})
 }
 
 // ======================================================================================
 // DeleteArtifact
 
-// TestManagerDeleteArtifact validates deletion, and that the backing object is deliberately
-// left for the object-reaping GC rather than removed here.
+// TestManagerDeleteArtifact validates deletion, and that the objects the artifact's versions
+// used are deliberately left in the store rather than removed here.
 func TestManagerDeleteArtifact(t *testing.T) {
 	log.SetLevel(log.DebugLevel)
 
@@ -436,35 +831,14 @@ func TestManagerDeleteArtifact(t *testing.T) {
 			RunAndReturn(runTxForManager(mockDatabase)).
 			Once()
 
-		// No object store expectations. The object the entry referenced is left in the store
-		// and reclaimed later by the object-reaping GC; deleting it here would place a second
-		// reclaimer alongside the GC (see DESIGN §4.1, §8.2.1). A DeleteObject call would fail
-		// this case.
+		// No object store expectations. The objects the artifact's versions used stay in the
+		// store, together with their storage objects; only the maintenance sweep ever deletes a
+		// final object (see DESIGN §4.1, §8.2.1). A DeleteObject call would fail this case.
 		assert.Nil(manager.DeleteArtifact(context.Background(), entry.ID, nil))
 
 		mocks.s3.AssertNotCalled(
-			t, "DeleteObject", mock.Anything, unitTestBucket, entry.ObjectKey,
+			t, "DeleteObject", mock.Anything, unitTestBucket, entry.HeadObject.ObjectKey,
 		)
-	})
-
-	t.Run("deletes a MISSING_OBJECT entry", func(t *testing.T) {
-		assert := assert.New(t)
-		manager, mocks := newUnitTestManager(t)
-
-		workspace := sampleWorkspace("test-workspace")
-		entry := sampleArtifact(workspace, "quarantined")
-		entry.State = models.ArtifactStateMissingObject
-
-		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().DeleteArtifact(mock.Anything, entry.ID).Return(nil).Once()
-		mocks.persistence.EXPECT().
-			UseDatabaseInTransaction(mock.Anything, mock.Anything).
-			RunAndReturn(runTxForManager(mockDatabase)).
-			Once()
-
-		// Deleting the row is exactly how an operator clears a quarantined artifact once the
-		// data loss has been triaged, so the manager must not gate on state (see DESIGN §7.1).
-		assert.Nil(manager.DeleteArtifact(context.Background(), entry.ID, nil))
 	})
 
 	t.Run("deletes within an active session", func(t *testing.T) {

@@ -64,7 +64,7 @@ func (o *dockerOperatorImpl) UploadArtifact(
 	name string,
 	description *string,
 	activeSession db.Database,
-) (models.Artifact, error) {
+) (models.ArtifactWithHead, error) {
 	logTags := o.GetLogTagsForContext(ctx)
 
 	failure := func(err error) error {
@@ -77,14 +77,14 @@ func (o *dockerOperatorImpl) UploadArtifact(
 	}
 
 	if err := verifyArtifactNameFree(ctx, o.manager, workspace, name, activeSession); err != nil {
-		return models.Artifact{}, failure(err)
+		return models.ArtifactWithHead{}, failure(err)
 	}
 
 	// The workspace ID is the container-name subject: there is no artifact ID to name these
 	// runs after until the registration at the end succeeds.
 	stagingObjKey, err := o.stageFromVolume(ctx, workspace, sourcePath, workspace.ID)
 	if err != nil {
-		return models.Artifact{}, failure(err)
+		return models.ArtifactWithHead{}, failure(err)
 	}
 
 	// A failure from here on leaves the staged object unreferenced. It is deliberately not
@@ -95,7 +95,7 @@ func (o *dockerOperatorImpl) UploadArtifact(
 		ctx, workspace, stagingObjKey, name, description, activeSession,
 	)
 	if err != nil {
-		return models.Artifact{}, failure(err)
+		return models.ArtifactWithHead{}, failure(err)
 	}
 
 	log.
@@ -116,7 +116,7 @@ See the Operator interface for the full contract.
 
 	@param ctx context.Context - execution context
 	@param workspace models.Workspace - workspace this is for
-	@param artifact models.Artifact - the artifact whose content is replaced
+	@param artifact models.ArtifactWithHead - the artifact whose content is replaced
 	@param sourcePath string - the file to upload, within the workspace volume
 	@param activeSession db.Database - if set, an existing open DB transaction to work within
 	@returns the updated artifact entry
@@ -124,10 +124,10 @@ See the Operator interface for the full contract.
 func (o *dockerOperatorImpl) UpdateArtifact(
 	ctx context.Context,
 	workspace models.Workspace,
-	artifact models.Artifact,
+	artifact models.ArtifactWithHead,
 	sourcePath string,
 	activeSession db.Database,
-) (models.Artifact, error) {
+) (models.ArtifactWithHead, error) {
 	logTags := o.GetLogTagsForContext(ctx)
 
 	failure := func(err error) error {
@@ -141,10 +141,10 @@ func (o *dockerOperatorImpl) UpdateArtifact(
 	// The caller resolved the workspace and the artifact independently, and this is the only
 	// place the pair is ever checked against each other. It matters because the two feed
 	// different halves of the operation: the workspace supplies the volume that gets mounted
-	// and read, the artifact supplies the row that gets rewritten. A mismatch would publish
+	// and read, the artifact gets the new version. A mismatch would publish
 	// one workspace's bytes as another workspace's artifact.
 	if artifact.WorkspaceID != workspace.ID {
-		return models.Artifact{}, failure(goutils.NewBadInputError(
+		return models.ArtifactWithHead{}, failure(goutils.NewBadInputError(
 			fmt.Sprintf(
 				"artifact %s belongs to workspace %s, not workspace %s",
 				artifact.ID, artifact.WorkspaceID, workspace.ID,
@@ -152,18 +152,19 @@ func (o *dockerOperatorImpl) UpdateArtifact(
 		))
 	}
 
-	// No artifact-state gate. A `MISSING_OBJECT` artifact is an explicitly legitimate target -
-	// re-uploading content is how one is repaired - which is why this differs from the read
-	// path, where only a `RECORDED` artifact has an object to serve (see DESIGN §6.3).
+	// No check on the HEAD's object. An artifact whose HEAD lost its content is an explicitly
+	// legitimate target - re-uploading content is how one is repaired - which is why this
+	// differs from the read path, where only a HEAD with its object can be served (see DESIGN
+	// §6.3).
 	stagingObjKey, err := o.stageFromVolume(ctx, workspace, sourcePath, artifact.ID)
 	if err != nil {
-		return models.Artifact{}, failure(err)
+		return models.ArtifactWithHead{}, failure(err)
 	}
 
 	// As in UploadArtifact, a staged object orphaned past this point is left for the sweep.
 	entry, err := o.manager.UpdateArtifactContent(ctx, artifact, stagingObjKey, activeSession)
 	if err != nil {
-		return models.Artifact{}, failure(err)
+		return models.ArtifactWithHead{}, failure(err)
 	}
 
 	log.

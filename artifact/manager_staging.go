@@ -2,6 +2,7 @@ package artifact
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -116,21 +117,25 @@ object key.
 In preparation, the function verified the staging object key is a valid for objects staged
 for this particular workspace; this is based on object key prefix matching.
 
-Once verified, it then extract basic information regarding object from the staged object
-  - object size
-  - object MIME type - computed using a portion of the object data with a magic number library
+Once verified, it reads the staged object's size and SHA-256 checksum. Every staging path sets
+the checksum; an object without one is refused.
 
-With that information, a final storage object key for this workspace is defined, and the
-staging object is copied into storage object key with the computed MIME type.
+The checksum is then looked up. When a storage object already holds the content, the new
+artifact's first version uses it, and nothing is sniffed or copied. Otherwise the object's MIME
+type is computed from a portion of its data with a magic number library, and the staging object
+is copied to a new final storage object key with that MIME type.
 
-Finally, a new artifact entry is defined in that workspace.
+Finally, in one transaction, any copy is recorded as a storage object, and a new artifact entry
+is defined in that workspace with a first version on the storage object. If another upload of
+the same content recorded a storage object since the lookup, the artifact uses it instead, and
+the new copy is left unreferenced (see DESIGN §6.1).
 
 The order is load-bearing: copy, then insert, then a best-effort staging delete. Inserting
 before the copy would leave a row pointing at nothing, so it is never done. The accepted
 consequence runs the other way - a failure between the copy and the insert, including a
 rollback of an enclosing `activeSession`, leaves the final object unreferenced. That is by
-design; the object-reaping GC reclaims it as an aged final object with no backing row (see
-DESIGN §6.1, §8.2.1).
+design; the object-reaping GC reclaims it as an aged final object with no storage object entry
+(see DESIGN §6.1, §8.2.1).
 
 The parent workspace is taken as already resolved by the caller and is not re-read here; the
 foreign key constraint remains the real guard (see DESIGN §7.5).
@@ -154,11 +159,11 @@ func (m *managerImpl) RegisterNewArtifact(
 	name string,
 	description *string,
 	activeSession db.Database,
-) (models.Artifact, error) {
+) (models.ArtifactWithHead, error) {
 	logTags := m.GetLogTagsForContext(ctx)
 
-	failure := func(err error) (models.Artifact, error) {
-		return models.Artifact{}, models.NewArtifactMangerError(
+	failure := func(err error) (models.ArtifactWithHead, error) {
+		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
 			fmt.Sprintf(
 				"failed to register artifact '%s' in workspace %s", name, workspace.ID,
 			), err, true,
@@ -186,39 +191,28 @@ func (m *managerImpl) RegisterNewArtifact(
 	); err != nil {
 		return failure(err)
 	}
+	if err := requireStagedChecksum(stagingObjKey, stagingStat); err != nil {
+		return failure(err)
+	}
 
-	mimeType, err := m.sniffObjectMIMEType(ctx, stagingObjKey)
+	content, err := m.storeStagedContent(ctx, stagingObjKey, stagingStat, activeSession)
 	if err != nil {
 		return failure(err)
 	}
 
-	storeObjKey := m.newStoreObjectKey(workspace.ID)
-
-	s3Client, err = m.s3Client(ctx)
-	if err != nil {
-		return failure(err)
-	}
-
-	// Staging and storage share one bucket, distinguished by key prefix (see DESIGN §8.1), so
-	// this is a server-side copy within the bucket that rewrites the MIME type to the sniffed
-	// value.
-	if err := s3Client.CopyObject(
-		ctx, m.storeConfig.Bucket, stagingObjKey, m.storeConfig.Bucket, storeObjKey, &mimeType,
-	); err != nil {
-		return failure(err)
-	}
-
-	var newEntry models.Artifact
+	var newEntry models.ArtifactWithHead
 	if err := db.ActiveSessionWrapper(
 		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
-			var err error
-			newEntry, err = dbClient.DefineNewArtifact(dbCtx, db.NewArtifactParameter{
+			object, err := m.storageObjectFor(dbCtx, dbClient, content)
+			if err != nil {
+				return err
+			}
+
+			created, err := dbClient.DefineNewArtifact(dbCtx, db.NewArtifactParameter{
 				WorkspaceID: workspace.ID,
 				Name:        name,
 				Description: description,
-				ObjectKey:   storeObjKey,
-				MIMEType:    mimeType,
-				Size:        stagingStat.Size,
+				ObjectID:    object.ID,
 			})
 			if err != nil {
 				return goutils.NewPersistenceError(
@@ -227,16 +221,46 @@ func (m *managerImpl) RegisterNewArtifact(
 					), err, true,
 				)
 			}
+
+			// Re-read within the same transaction for the HEAD version and its object.
+			newEntry, err = dbClient.GetArtifactWithHead(dbCtx, created.ID)
+			if err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to read back new artifact %s", created.ID), err, true,
+				)
+			}
 			return nil
 		},
 	); err != nil {
 		return failure(err)
 	}
 
-	// Best-effort: the entry is already committed, so failing the call over leftover staging
-	// debris would be strictly worse than leaving it. The maintenance sweep reclaims aged
-	// staging objects (see DESIGN §6.1 step 7, §8.2.1). Failing to even acquire a client is
-	// the same class of failure, so it takes the same path.
+	m.deleteStagingObject(ctx, stagingObjKey, "registration")
+
+	log.
+		WithFields(logTags).
+		WithField("workspace", workspace.ID).
+		WithField("artifact", newEntry.ID).
+		WithField("version", newEntry.Head.ID).
+		Debug("Registered new artifact")
+
+	return newEntry, nil
+}
+
+/*
+deleteStagingObject delete a staging object once its content is in the entry, best-effort.
+
+The entry is already committed, so failing the call over leftover staging debris would be
+strictly worse than leaving it. The maintenance sweep reclaims aged staging objects (see DESIGN
+§6.1 step 7, §8.2.1). Failing to even acquire a client is the same class of failure, so it takes
+the same path. Either failure is only logged.
+
+	@param ctx context.Context - execution context
+	@param stagingObjKey string - the staging object to delete
+	@param step string - the step the staging object was used for, for the log
+*/
+func (m *managerImpl) deleteStagingObject(ctx context.Context, stagingObjKey string, step string) {
+	logTags := m.GetLogTagsForContext(ctx)
 	if s3Client, err := m.s3Client(ctx); err != nil {
 		log.
 			WithError(err).
@@ -248,48 +272,252 @@ func (m *managerImpl) RegisterNewArtifact(
 			WithError(err).
 			WithFields(logTags).
 			WithField("staging_object_key", stagingObjKey).
-			Warn("Failed to delete staging object after registration; left for reclamation")
+			Warnf("Failed to delete staging object after %s; left for reclamation", step)
+	}
+}
+
+/*
+requireStagedChecksum refuse a staged object the object store reports no SHA-256 checksum for.
+
+The checksum is the storage object's de-dup key, so an object without one can't be recorded.
+Every staging path sets it: the presigned PUT binds `x-amz-checksum-sha256`, and the text
+path's `PutObject` sends one. Checked before the copy, so a refused object costs nothing.
+
+	@param stagingObjKey string - the staged object, for the error message
+	@param stat goutils.S3ObjectStat - the staged object's stats
+*/
+func requireStagedChecksum(stagingObjKey string, stat goutils.S3ObjectStat) error {
+	if stat.CheckSum == "" {
+		return goutils.NewBadInputError(
+			fmt.Sprintf(
+				"staged object '%s' has no SHA-256 checksum; upload it with one", stagingObjKey,
+			), nil, true,
+		)
+	}
+	return nil
+}
+
+// stagedContent where a staged object's content is stored: a storage object that already holds
+// it, or a copy just made to a new final key that is still to be recorded.
+type stagedContent struct {
+	// stored the storage object already holding the content. Nil when the content was copied.
+	stored *models.StorageObject
+	// copied the copy to record as a storage object, when stored is nil
+	copied db.NewStorageObjectParameter
+}
+
+/*
+storeStagedContent make sure a staged object's content is in storage, copying it only when cairn
+does not hold it yet.
+
+The checksum is looked up first. When a storage object already holds the content, it is used:
+the staged object is neither sniffed nor copied, and the MIME type is the one the stored object
+was given when its own bytes were sniffed. Otherwise the staged object is sniffed and copied to a
+new random final key with that MIME type (see DESIGN §6.1 step 2). A key is never reused.
+
+Nothing is locked between the lookup and the version insert that follows. If the unreferenced
+object sweep deletes the storage object in that gap, the insert fails, and a retry misses the
+lookup and copies (see DESIGN §8.2.1 item 4). A hit makes no object store call before the
+insert, so the gap is short.
+
+	@param ctx context.Context - execution context
+	@param stagingObjKey string - the staged object
+	@param stagingStat goutils.S3ObjectStat - the staged object's stats, with its checksum
+	@param activeSession db.Database - if set, the lookup runs within this transaction
+	@returns where the content is stored
+*/
+func (m *managerImpl) storeStagedContent(
+	ctx context.Context,
+	stagingObjKey string,
+	stagingStat goutils.S3ObjectStat,
+	activeSession db.Database,
+) (stagedContent, error) {
+	stored, err := m.findStoredContent(ctx, stagingStat.CheckSum, activeSession)
+	if err != nil {
+		return stagedContent{}, err
+	}
+	if stored != nil {
+		log.
+			WithFields(m.GetLogTagsForContext(ctx)).
+			WithField("object", stored.ID).
+			WithField("object_key", stored.ObjectKey).
+			WithField("staging_object_key", stagingObjKey).
+			Debug("Content already stored; skipped the copy")
+		return stagedContent{stored: stored}, nil
+	}
+
+	mimeType, err := m.sniffObjectMIMEType(ctx, stagingObjKey)
+	if err != nil {
+		return stagedContent{}, err
+	}
+
+	storeObjKey := m.newStoreObjectKey()
+
+	s3Client, err := m.s3Client(ctx)
+	if err != nil {
+		return stagedContent{}, err
+	}
+
+	// Staging and storage share one bucket, distinguished by key prefix (see DESIGN §8.1), so
+	// this is a server-side copy within the bucket that rewrites the MIME type to the sniffed
+	// value.
+	if err := s3Client.CopyObject(
+		ctx, m.storeConfig.Bucket, stagingObjKey, m.storeConfig.Bucket, storeObjKey, &mimeType,
+	); err != nil {
+		return stagedContent{}, err
+	}
+
+	return stagedContent{copied: db.NewStorageObjectParameter{
+		ObjectKey: storeObjKey,
+		Size:      stagingStat.Size,
+		MIMEType:  mimeType,
+		Checksum:  stagingStat.CheckSum,
+	}}, nil
+}
+
+/*
+findStoredContent look up the storage object that already holds some content, by its checksum.
+
+	@param ctx context.Context - execution context
+	@param checksum string - SHA-256 of the content, base64 encoded
+	@param activeSession db.Database - if set, the lookup runs within this transaction
+	@returns the storage object holding the content, or nil when cairn does not hold it yet
+*/
+func (m *managerImpl) findStoredContent(
+	ctx context.Context, checksum string, activeSession db.Database,
+) (*models.StorageObject, error) {
+	var stored *models.StorageObject
+	if err := db.ActiveSessionWrapper(
+		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
+			object, err := dbClient.GetStorageObjectByChecksum(dbCtx, checksum)
+			if err == nil {
+				stored = &object
+				return nil
+			}
+			// A miss is not a SQL error, so it leaves an active session usable.
+			var notFound goutils.NotFoundError
+			if errors.As(err, &notFound) {
+				return nil
+			}
+			return goutils.NewPersistenceError(
+				fmt.Sprintf("failed to look up the storage object holding checksum '%s'", checksum),
+				err,
+				true,
+			)
+		},
+	); err != nil {
+		return nil, err
+	}
+	return stored, nil
+}
+
+/*
+storageObjectFor the storage object a new version goes on: the one that already holds the
+content, or the copy, recorded now with `recordStorageObject`.
+
+It runs inside the caller's transaction.
+
+	@param ctx context.Context - execution context
+	@param dbClient db.Database - the open transaction to record within
+	@param content stagedContent - where the content is stored, from `storeStagedContent`
+	@returns the storage object holding the content
+*/
+func (m *managerImpl) storageObjectFor(
+	ctx context.Context, dbClient db.Database, content stagedContent,
+) (models.StorageObject, error) {
+	if content.stored != nil {
+		return *content.stored, nil
+	}
+	return m.recordStorageObject(ctx, dbClient, content.copied)
+}
+
+/*
+recordStorageObject record an object just copied to its final key as a storage object, or find
+the storage object that already holds the same content.
+
+It runs inside the caller's transaction, so the storage object entry and the artifact version
+that uses it are written together.
+
+The checksum was looked up before the copy, so a storage object with the same checksum exists
+here only when another upload of the same content recorded it since. `DefineNewStorageObject`
+then refuses the new entry with a `StorageObjectExistsError`, and the existing entry is returned
+instead. The new copy is left with no entry, and the object-reaping GC reclaims it (see DESIGN
+§6.1, §8.2.1). The insert skips on conflict rather than failing the statement, so the
+transaction is still usable for the lookup.
+
+	@param ctx context.Context - execution context
+	@param dbClient db.Database - the open transaction to record within
+	@param params db.NewStorageObjectParameter - the copied object
+	@returns the storage object holding the content
+*/
+func (m *managerImpl) recordStorageObject(
+	ctx context.Context, dbClient db.Database, params db.NewStorageObjectParameter,
+) (models.StorageObject, error) {
+	object, err := dbClient.DefineNewStorageObject(ctx, params)
+	if err == nil {
+		return object, nil
+	}
+
+	var exists models.StorageObjectExistsError
+	if !errors.As(err, &exists) {
+		return models.StorageObject{}, goutils.NewPersistenceError(
+			fmt.Sprintf("failed to record storage object '%s'", params.ObjectKey), err, true,
+		)
+	}
+
+	object, err = dbClient.GetStorageObjectByChecksum(ctx, params.Checksum)
+	if err != nil {
+		return models.StorageObject{}, goutils.NewPersistenceError(
+			fmt.Sprintf(
+				"failed to read the storage object already holding checksum '%s'", params.Checksum,
+			), err, true,
+		)
 	}
 
 	log.
-		WithFields(logTags).
-		WithField("workspace", workspace.ID).
-		WithField("artifact", newEntry.ID).
-		WithField("object_key", storeObjKey).
-		Debug("Registered new artifact")
+		WithFields(m.GetLogTagsForContext(ctx)).
+		WithField("object", object.ID).
+		WithField("unused_object_key", params.ObjectKey).
+		Debug("Content already stored; using the existing storage object")
 
-	return newEntry, nil
+	return object, nil
 }
 
 /*
 UpdateArtifactContent replace an existing artifact's content with a newly staged object.
 
 This is `RegisterNewArtifact` minus the insert: the artifact entry already exists, so the
-function only needs to determine the newly staged object's size and MIME type, copy it
-into a new final storage object key, and repoint the entry at it (see DESIGN §6.3).
+function only needs to measure the newly staged object, find or make the storage object holding
+its content, and add a new version on it that becomes HEAD (see DESIGN §6.3).
+
+The checksum is looked up twice, before anything is sniffed or copied:
+  - When one of the artifact's own versions already holds the content, HEAD moves to that
+    version, and nothing else happens: no new version, no sniff, no copy. HEAD moves even when
+    the version is already HEAD, so the revision still goes up by one.
+  - Otherwise, as at registration, content cairn already holds is used, with no sniff and no
+    copy. Content it does not hold yet has its MIME type sniffed, and is copied into a new final
+    storage object key and recorded as a storage object.
 
 Every pre-copy check `RegisterNewArtifact` performs applies here unchanged - the staging
 object key is verified as belonging to this artifact's workspace, and the object's
 measured size is checked against the single-PUT size cap before anything is copied, so an
 over-cap object never reaches the entry (see DESIGN §7.5).
 
-The content is always copied to a NEW final object key rather than over the existing one.
-The entry is then flipped to the new key in a single update, so a reader never observes it
-pointing at a half-written object. The old object is left behind by design; the
-object-reaping GC reclaims it as an aged final object with no backing row (see DESIGN
-§6.2, §6.3, §8.2.1).
+Content that is copied always goes to a NEW final object key rather than over the existing one.
+HEAD then moves to the new version in a single update, so a reader never observes it pointing
+at a half-written object. The old object stays, used by the old version (see DESIGN §6.2,
+§6.3).
 
-Concurrent updates are last-writer-wins. Each writer copies to its own new key, and the
-final entry update decides the winner; the loser's object is reclaimed the same way. The
-entry update carries no expected revision, so it is unguarded, though it still raises the
-entry's revision (see DESIGN §7.5.2).
+Concurrent updates are last-writer-wins. Each writer adds its own version, and the HEAD update
+that runs last decides which one is HEAD. The update carries
+no expected revision, so it is unguarded, though it still raises the entry's revision (see
+DESIGN §7.5.2).
 
-An artifact quarantined as `MISSING_OBJECT` is a legitimate target: re-uploading its bytes
-is exactly how it is brought back into service. The state transition is validated by the
-persistence layer, so no state gate is applied here.
+An artifact whose HEAD lost its content is a legitimate target: re-uploading its bytes is
+exactly how it is brought back into service, so no check on the HEAD's object is applied here.
 
 	@param ctx context.Context - execution context
-	@param artifact models.Artifact - the artifact to update
+	@param artifact models.ArtifactWithHead - the artifact to update
 	@param stagingObjKey string - the staging object returned by `GetArtifactStagingPutURL`.
 	    The system expects the artifact entry's new data file is stored at this location
 	    already.
@@ -300,10 +528,10 @@ persistence layer, so no state gate is applied here.
 */
 func (m *managerImpl) UpdateArtifactContent(
 	ctx context.Context,
-	artifact models.Artifact,
+	artifact models.ArtifactWithHead,
 	stagingObjKey string,
 	activeSession db.Database,
-) (models.Artifact, error) {
+) (models.ArtifactWithHead, error) {
 	return m.updateArtifactContent(ctx, artifact, stagingObjKey, nil, activeSession)
 }
 
@@ -311,14 +539,16 @@ func (m *managerImpl) UpdateArtifactContent(
 updateArtifactContent replace an existing artifact's content with a newly staged object,
 optionally as a compare-and-swap.
 
-`UpdateArtifactContent` with one addition: given an expected revision, the entry is only
-repointed while it is still at that revision, and otherwise left untouched with an
-`ArtifactRevisionConflictError` returned (see DESIGN §7.5.2). The copy to the new final key
-has already happened by then, so a refused update leaves that object unreferenced for the
-reaping GC, like any other failure after the copy.
+`UpdateArtifactContent` with one addition: given an expected revision, HEAD only moves while
+the entry is still at that revision, and otherwise the entry is left untouched with an
+`ArtifactRevisionConflictError` returned (see DESIGN §7.5.2). This holds whether HEAD moves to a
+new version or to the version that already holds the content. The transaction rolls back, so
+neither the new version nor a new storage object entry stays. When the content was copied, the
+copy to the new final key has already happened by then, so a refused update leaves that object
+unreferenced for the reaping GC, like any other failure after the copy.
 
 	@param ctx context.Context - execution context
-	@param artifact models.Artifact - the artifact to update
+	@param artifact models.ArtifactWithHead - the artifact to update
 	@param stagingObjKey string - the staging object holding the new content
 	@param expectedRevision *int64 - if set, only update the entry while it is still at this
 	    revision
@@ -329,15 +559,15 @@ reaping GC, like any other failure after the copy.
 */
 func (m *managerImpl) updateArtifactContent(
 	ctx context.Context,
-	artifact models.Artifact,
+	artifact models.ArtifactWithHead,
 	stagingObjKey string,
 	expectedRevision *int64,
 	activeSession db.Database,
-) (models.Artifact, error) {
+) (models.ArtifactWithHead, error) {
 	logTags := m.GetLogTagsForContext(ctx)
 
-	failure := func(err error) (models.Artifact, error) {
-		return models.Artifact{}, models.NewArtifactMangerError(
+	failure := func(err error) (models.ArtifactWithHead, error) {
+		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
 			fmt.Sprintf("failed to update artifact %s content", artifact.ID), err, true,
 		)
 	}
@@ -363,45 +593,60 @@ func (m *managerImpl) updateArtifactContent(
 	); err != nil {
 		return failure(err)
 	}
+	if err := requireStagedChecksum(stagingObjKey, stagingStat); err != nil {
+		return failure(err)
+	}
 
-	// Re-sniffed rather than carried over from the entry: the new content is new content, and
-	// may well be of a different type than what the artifact held before.
-	mimeType, err := m.sniffObjectMIMEType(ctx, stagingObjKey)
+	// Content one of the artifact's versions already holds makes no new version: HEAD moves to
+	// that version, and nothing is sniffed or copied.
+	moved, found, err := m.moveHeadToStoredVersion(
+		ctx, artifact, stagingStat.CheckSum, expectedRevision, activeSession,
+	)
+	if err != nil {
+		return failure(err)
+	}
+	if found {
+		m.deleteStagingObject(ctx, stagingObjKey, "content update")
+
+		log.
+			WithFields(logTags).
+			WithField("workspace", artifact.WorkspaceID).
+			WithField("artifact", artifact.ID).
+			WithField("old_version", artifact.Head.ID).
+			WithField("version", moved.Head.ID).
+			Debug("Content already held by a version; moved HEAD to it")
+
+		return moved, nil
+	}
+
+	// Content cairn does not hold yet is sniffed again rather than given the entry's MIME type:
+	// new content may be of a different type than what the artifact held before. It is copied
+	// to a NEW key, never over the existing object, which would make the update non-atomic
+	// (see DESIGN §6.2).
+	content, err := m.storeStagedContent(ctx, stagingObjKey, stagingStat, activeSession)
 	if err != nil {
 		return failure(err)
 	}
 
-	// A NEW key every time. Copying over the existing object would make the update
-	// non-atomic, and a same-key copy is its own hazard in an S3-compatible store (see
-	// DESIGN §6.2).
-	storeObjKey := m.newStoreObjectKey(artifact.WorkspaceID)
-
-	s3Client, err = m.s3Client(ctx)
-	if err != nil {
-		return failure(err)
-	}
-
-	if err := s3Client.CopyObject(
-		ctx, m.storeConfig.Bucket, stagingObjKey, m.storeConfig.Bucket, storeObjKey, &mimeType,
-	); err != nil {
-		return failure(err)
-	}
-
-	var updated models.Artifact
+	var updated models.ArtifactWithHead
 	if err := db.ActiveSessionWrapper(
 		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
+			object, err := m.storageObjectFor(dbCtx, dbClient, content)
+			if err != nil {
+				return err
+			}
+
 			if err := dbClient.UpdateArtifactObject(
-				dbCtx, artifact.ID, storeObjKey, mimeType, stagingStat.Size, expectedRevision,
+				dbCtx, artifact.ID, object.ID, expectedRevision,
 			); err != nil {
 				return goutils.NewPersistenceError(
-					fmt.Sprintf("failed to repoint artifact %s at its new object", artifact.ID),
+					fmt.Sprintf("failed to move artifact %s HEAD to a new version", artifact.ID),
 					err,
 					true,
 				)
 			}
 			// Re-read within the same transaction so the returned entry reflects the update.
-			var err error
-			updated, err = dbClient.GetArtifact(dbCtx, artifact.ID)
+			updated, err = dbClient.GetArtifactWithHead(dbCtx, artifact.ID)
 			if err != nil {
 				return goutils.NewPersistenceError(
 					fmt.Sprintf("failed to read back updated artifact %s", artifact.ID), err, true,
@@ -413,33 +658,114 @@ func (m *managerImpl) updateArtifactContent(
 		return failure(err)
 	}
 
-	// Best-effort: the entry already points at the new object, so failing the call over
-	// leftover staging debris would be strictly worse than leaving it. The maintenance sweep
-	// reclaims aged staging objects (see DESIGN §8.2.1). Failing to even acquire a client is
-	// the same class of failure, so it takes the same path.
-	if s3Client, err := m.s3Client(ctx); err != nil {
-		log.
-			WithError(err).
-			WithFields(logTags).
-			WithField("staging_object_key", stagingObjKey).
-			Warn("Failed to acquire object store client to delete staging object; left for reclamation")
-	} else if err := s3Client.DeleteObject(ctx, m.storeConfig.Bucket, stagingObjKey); err != nil {
-		log.
-			WithError(err).
-			WithFields(logTags).
-			WithField("staging_object_key", stagingObjKey).
-			Warn("Failed to delete staging object after content update; left for reclamation")
-	}
+	m.deleteStagingObject(ctx, stagingObjKey, "content update")
 
 	log.
 		WithFields(logTags).
 		WithField("workspace", artifact.WorkspaceID).
 		WithField("artifact", artifact.ID).
-		WithField("old_object_key", artifact.ObjectKey).
-		WithField("object_key", storeObjKey).
+		WithField("old_version", artifact.Head.ID).
+		WithField("version", updated.Head.ID).
 		Debug("Updated artifact content")
 
 	return updated, nil
+}
+
+/*
+moveHeadToStoredVersion move an artifact's HEAD to the version that already holds some content,
+if it has one.
+
+The artifact's versions are looked up by the content's checksum. When none holds it, nothing
+changes and false is returned. Otherwise HEAD moves to the matching version with
+`MoveArtifactHead`, and the entry is read back, in the same transaction. The move raises the
+revision even when the version is already HEAD (see DESIGN §7.5.2).
+
+More than one version can hold the content: two updates with the same new content at once can
+both miss this lookup and both add a version. The caller's HEAD is then preferred when it is one
+of them, so HEAD stays where it is; otherwise the newest is taken.
+
+The lookup takes no lock. A prune between it and the move can remove the matched version, and
+the move then fails; a retry finds what is left.
+
+	@param ctx context.Context - execution context
+	@param artifact models.ArtifactWithHead - the artifact being updated
+	@param checksum string - SHA-256 of the new content, base64 encoded
+	@param expectedRevision *int64 - if set, only move HEAD while the entry is still at this
+	    revision
+	@param activeSession db.Database - if set, this is an existing open DB persistence
+	    layer transaction, and function will perform additional persistence operations
+	    within it.
+	@returns the updated artifact entry, and whether a version held the content
+*/
+func (m *managerImpl) moveHeadToStoredVersion(
+	ctx context.Context,
+	artifact models.ArtifactWithHead,
+	checksum string,
+	expectedRevision *int64,
+	activeSession db.Database,
+) (models.ArtifactWithHead, bool, error) {
+	var updated models.ArtifactWithHead
+	found := false
+
+	if err := db.ActiveSessionWrapper(
+		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
+			versions, err := dbClient.ListArtifactVersionsWithObject(
+				dbCtx, db.ArtifactVersionQueryFilter{
+					ArtifactID: &artifact.ID, Checksums: []string{checksum},
+				},
+			)
+			if err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf(
+						"failed to look up the version of artifact %s holding checksum '%s'",
+						artifact.ID, checksum,
+					),
+					err,
+					true,
+				)
+			}
+			if len(versions) == 0 {
+				return nil
+			}
+
+			// Pick the version HEAD moves to. More than one version can hold the same content.
+			// When HEAD is one of them, HEAD stays on its own version: the content is unchanged,
+			// so the HEAD version ID must not change either. Moving to another version with the
+			// same bytes would report a version change that never happened. Otherwise take the
+			// newest match; the listing is oldest first, so that is the last one.
+			target := versions[len(versions)-1].ID
+			for _, version := range versions {
+				if version.ID == artifact.CurrentVersionID {
+					target = version.ID
+					break
+				}
+			}
+
+			if err := dbClient.MoveArtifactHead(
+				dbCtx, artifact.ID, target, expectedRevision,
+			); err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to move artifact %s HEAD to version %s", artifact.ID, target),
+					err,
+					true,
+				)
+			}
+
+			// Re-read within the same transaction so the returned entry reflects the move.
+			updated, err = dbClient.GetArtifactWithHead(dbCtx, artifact.ID)
+			if err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to read back updated artifact %s", artifact.ID), err, true,
+				)
+			}
+			found = true
+			return nil
+		},
+	); err != nil {
+		return models.ArtifactWithHead{}, false, err
+	}
+
+	return updated, found, nil
 }
 
 // ======================================================================================
@@ -519,9 +845,9 @@ func (m *managerImpl) CreateTextArtifact(
 	name string,
 	description *string,
 	activeSession db.Database,
-) (models.Artifact, error) {
+) (models.ArtifactWithHead, error) {
 	if err := verifyArtifactNameFree(ctx, m, workspace, name, activeSession); err != nil {
-		return models.Artifact{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
 			fmt.Sprintf(
 				"failed to create text artifact '%s' in workspace %s", name, workspace.ID,
 			), err, true,
@@ -532,7 +858,7 @@ func (m *managerImpl) CreateTextArtifact(
 	// errors are passed back as they are rather than wrapped a second time.
 	stagingObjKey, err := m.StageTextBlob(ctx, workspace, content)
 	if err != nil {
-		return models.Artifact{}, err
+		return models.ArtifactWithHead{}, err
 	}
 
 	return m.RegisterNewArtifact(ctx, workspace, stagingObjKey, name, description, activeSession)
@@ -617,13 +943,13 @@ against the content with LF line endings, whatever the artifact uses, and the re
 staged in the artifact's own line ending (see DESIGN §7.6.2) under `StageTextBlob`'s
 rules.
 
-Nothing is committed: the entry still points at its existing content. The entry returned
+Nothing is committed: HEAD is still the existing version. The entry returned
 is the one the edits were applied to, and committing the staging object guarded on that
 entry's revision is what makes the edit a compare-and-swap (see DESIGN §7.5.2).
 `EditTextArtifact` does exactly that, starting over on a conflict.
 
 A conflict can also surface here, before any commit: when the entry is not at the base
-revision, or when it moved to a new object while its content was being read.
+revision, or when its HEAD content changed while it was being read.
 
 	@param ctx context.Context - execution context
 	@param artifactID string - ID of the artifact to edit
@@ -642,9 +968,9 @@ func (m *managerImpl) StageUpdatedArtifactText(
 	edits []models.TextEdit,
 	baseRevision *int64,
 	activeSession db.Database,
-) (models.Artifact, string, error) {
-	failure := func(err error) (models.Artifact, string, error) {
-		return models.Artifact{}, "", models.NewArtifactMangerError(
+) (models.ArtifactWithHead, string, error) {
+	failure := func(err error) (models.ArtifactWithHead, string, error) {
+		return models.ArtifactWithHead{}, "", models.NewArtifactMangerError(
 			fmt.Sprintf("failed to stage edit of artifact %s", artifactID), err, true,
 		)
 	}
@@ -700,8 +1026,8 @@ func (m *managerImpl) StageUpdatedArtifactText(
 EditTextArtifact apply a list of exact-text replacements to a plain text artifact.
 
 Each attempt stages the edit with `StageUpdatedArtifactText`, then commits it as a
-compare-and-swap: the entry is repointed at the edited content only while it is still at
-the revision the edits were applied to (see DESIGN §7.5.2).
+compare-and-swap: HEAD moves to a version on the edited content only while the entry is
+still at the revision the edits were applied to (see DESIGN §7.5.2).
 
 Without a base revision, a conflict starts the attempt over against the newer content,
 up to the configured number of attempts. The edits are re-applied, so a concurrent
@@ -722,7 +1048,7 @@ compare-and-swap exists to avoid.
 */
 func (m *managerImpl) EditTextArtifact(
 	ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64,
-) (models.Artifact, error) {
+) (models.ArtifactWithHead, error) {
 	maxAttempts := m.storeConfig.TextMaxAttempts
 
 	var lastConflict error
@@ -735,7 +1061,7 @@ func (m *managerImpl) EditTextArtifact(
 		// Only a conflict is worth starting over on, and only without a base revision: the
 		// revision never goes back down, so a newer one can never match the base again.
 		if !isRevisionConflict(err) || baseRevision != nil {
-			return models.Artifact{}, err
+			return models.ArtifactWithHead{}, err
 		}
 
 		lastConflict = err
@@ -747,7 +1073,7 @@ func (m *managerImpl) EditTextArtifact(
 			Debug("Artifact changed during a text edit; starting over")
 	}
 
-	return models.Artifact{}, models.NewArtifactMangerError(
+	return models.ArtifactWithHead{}, models.NewArtifactMangerError(
 		fmt.Sprintf(
 			"artifact %s kept changing; gave up editing it after %d attempt(s)",
 			artifactID, maxAttempts,
@@ -770,12 +1096,12 @@ on the revision it was applied to.
 */
 func (m *managerImpl) editTextArtifactOnce(
 	ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64,
-) (models.Artifact, error) {
+) (models.ArtifactWithHead, error) {
 	entry, stagingObjKey, err := m.StageUpdatedArtifactText(
 		ctx, artifactID, edits, baseRevision, nil,
 	)
 	if err != nil {
-		return models.Artifact{}, err
+		return models.ArtifactWithHead{}, err
 	}
 
 	// Guarded on the revision the edits were applied to, not on the base revision: the two are

@@ -976,20 +976,12 @@ func TestWorkspaceDeleteWorkspace(t *testing.T) {
 	// Case 5: the delete cascades to the workspace's artifact rows (DESIGN §4.1). No
 	// object-store interaction - the objects they referenced are left for the reaping GC.
 	workspace5 := defineWorkspace("unit-test-delete-cascade")
-	var artifact5 models.Artifact
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			var err error
-			artifact5, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-				WorkspaceID: workspace5.ID,
-				Name:        "unit-test-cascade-artifact",
-				ObjectKey:   fmt.Sprintf("%s/cascade-%s", workspace5.ID, ulid.Make().String()),
-				MIMEType:    "text/plain",
-				Size:        42,
-			})
-			return err
-		},
-	))
+	object5 := defineUnitTestStorageObject(utCtx, t, persistence)
+	artifact5 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace5.ID,
+		Name:        "unit-test-cascade-artifact",
+		ObjectID:    object5.ID,
+	})
 
 	assert.Nil(persistence.UseDatabaseInTransaction(
 		utCtx, func(ctx context.Context, dbClient db.Database) error {

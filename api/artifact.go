@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/alwitt/cairn/artifact"
 	"github.com/alwitt/cairn/db"
@@ -278,8 +277,8 @@ type RegisterArtifactRequest struct {
 // ArtifactEntryResponse response containing one artifact
 type ArtifactEntryResponse struct {
 	goutils.RestAPIBaseResponse
-	// Artifact the artifact
-	Artifact models.Artifact `json:"artifact" validate:"required"`
+	// Artifact the artifact, with its HEAD version and the HEAD's storage object
+	Artifact models.ArtifactWithHead `json:"artifact" validate:"required"`
 }
 
 // RegisterArtifact godoc
@@ -400,21 +399,22 @@ func (h ArtifactAPIHandler) RegisterArtifact(w http.ResponseWriter, r *http.Requ
 // ArtifactListResponse response containing a list of artifacts
 type ArtifactListResponse struct {
 	goutils.RestAPIBaseResponse
-	// Artifacts the list of artifacts
-	Artifacts []models.Artifact `json:"artifacts,omitempty" validate:"omitempty,dive"`
+	// Artifacts the list of artifacts, each with its HEAD version and the HEAD's storage object
+	Artifacts []models.ArtifactWithHead `json:"artifacts,omitempty" validate:"omitempty,dive"`
 }
 
 // ListArtifacts godoc
 // @Summary List a workspace's artifacts
-// @Description List the artifacts in a workspace. Metadata only. The state filter is a listing
-// @Description option, not a hardcoded filter: it defaults to RECORDED, and a caller triaging
-// @Description quarantined entries asks for MISSING_OBJECT explicitly.
+// @Description List the artifacts in a workspace, each with its HEAD version and the HEAD's
+// @Description storage object. Metadata only. The state filter is a listing option, not a
+// @Description hardcoded filter: it defaults to PRESENT, a caller triaging lost content asks
+// @Description for MISSING explicitly, and ANY lists every artifact.
 // @tags management
 // @Produce json
 // @Param X-Request-ID header string false "Request ID"
 // @Param workspaceID path string true "Workspace ID"
 // @Param name query []string false "Filter by artifact name" collectionFormat(multi)
-// @Param state query []string false "Filter by artifact state, defaults to RECORDED" collectionFormat(multi) Enums(RECORDED, MISSING_OBJECT)
+// @Param state query string false "Filter by whether the artifact's HEAD has its content, defaults to PRESENT" Enums(PRESENT, MISSING, ANY)
 // @Param offset query int false "Number of leading entries to skip"
 // @Param limit query int false "Max number of entries to return"
 // @Success 200 {object} ArtifactListResponse "success"
@@ -450,45 +450,31 @@ func (h ArtifactAPIHandler) ListArtifacts(w http.ResponseWriter, r *http.Request
 	var filters db.ArtifactQueryFilter
 
 	// Parse pagination parameters
-	if raw := query.Get("offset"); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil {
-			goutils.UpdateCodePositionInTags(logTags)
-			handlerError = err
-			errorMsg = "Query parameter 'offset' must be an integer"
-			respCode = http.StatusBadRequest
-			return
-		}
-		filters.Offset = &parsed
+	page, msg, err := parsePagination(query)
+	if err != nil {
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError, errorMsg, respCode = err, msg, http.StatusBadRequest
+		return
 	}
-	if raw := query.Get("limit"); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil {
-			goutils.UpdateCodePositionInTags(logTags)
-			handlerError = err
-			errorMsg = "Query parameter 'limit' must be an integer"
-			respCode = http.StatusBadRequest
-			return
-		}
-		filters.Limit = &parsed
-	}
+	filters.CommonListEntryQueryFilter = page
 
 	// Parse the name filter list. Artifact names are unique within a workspace, so this selects
 	// an exact set rather than performing a similarity search.
 	filters.TargetNames = append(filters.TargetNames, query["name"]...)
 
-	// Parse the state filter list. The values are validated by the persistence layer, which
-	// reports an unknown state as a validation failure.
-	for _, entry := range query["state"] {
-		filters.ArtifactStates = append(filters.ArtifactStates, models.ArtifactStateENUM(entry))
-	}
-
-	// Default the listing to the live state. An empty selection means "every state" at the
-	// persistence layer, which would surface quarantined entries to a caller that did not ask
-	// for them, so the default is applied here rather than left to the layer below (see DESIGN
-	// §7.1). There are only two states, so naming both is how a caller asks for everything.
-	if len(filters.ArtifactStates) == 0 {
-		filters.ArtifactStates = []models.ArtifactStateENUM{models.ArtifactStateRecorded}
+	// Parse the state filter: whether the artifact's HEAD has its content.
+	//
+	// The listing defaults to artifacts whose HEAD has its content. Unset means `ANY` at the
+	// persistence layer, which would surface lost content to a caller that did not ask for it,
+	// so the default is applied here rather than left to the layer below (see DESIGN §7.1). A
+	// caller asks for everything with `ANY`.
+	filters.HeadObjectState, msg, err = parseObjectStateFilter(
+		query, models.HeadObjectStatePresent,
+	)
+	if err != nil {
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError, errorMsg, respCode = err, msg, http.StatusBadRequest
+		return
 	}
 
 	{
@@ -530,8 +516,8 @@ func (h ArtifactAPIHandler) ListArtifacts(w http.ResponseWriter, r *http.Request
 // ArtifactDetailResponse response containing one artifact, optionally with a download URL
 type ArtifactDetailResponse struct {
 	goutils.RestAPIBaseResponse
-	// Artifact the artifact
-	Artifact models.Artifact `json:"artifact" validate:"required"`
+	// Artifact the artifact, with its HEAD version and the HEAD's storage object
+	Artifact models.ArtifactWithHead `json:"artifact" validate:"required"`
 	// GetURL a presigned GET URL for the artifact's content, present only when one was
 	// requested. Minted forcing `Content-Disposition: attachment`, so a browser opening it
 	// downloads the artifact rather than rendering it (see DESIGN §6.5).
@@ -541,8 +527,9 @@ type ArtifactDetailResponse struct {
 // GetArtifact godoc
 // @Summary Get one artifact
 // @Description Fetch one artifact by its ID. With `?presign`, a short lived GET URL for its
-// @Description content is minted alongside the metadata. Only a RECORDED artifact has a
-// @Description servable object, so requesting a URL for one in any other state is a conflict.
+// @Description content is minted alongside the metadata. Only an artifact whose HEAD has its
+// @Description storage object can be served, so requesting a URL for one whose content was
+// @Description lost is a conflict.
 // @tags management
 // @Produce json
 // @Param X-Request-ID header string false "Request ID"
@@ -578,49 +565,15 @@ func (h ArtifactAPIHandler) GetArtifact(w http.ResponseWriter, r *http.Request) 
 	}()
 
 	artifactID := mux.Vars(r)["artifactID"]
-	query := r.URL.Query()
 
-	// Parse the presign request. A bare `?presign` reads as true; an explicit value is parsed,
-	// so `?presign=false` behaves as though the flag were absent.
-	withGetURL := false
-	if values, present := query["presign"]; present {
-		withGetURL = true
-		if len(values) > 0 && values[0] != "" {
-			parsed, err := strconv.ParseBool(values[0])
-			if err != nil {
-				goutils.UpdateCodePositionInTags(logTags)
-				handlerError = err
-				errorMsg = "Query parameter 'presign' must be a boolean"
-				respCode = http.StatusBadRequest
-				return
-			}
-			withGetURL = parsed
-		}
-	}
-
-	// Parse the requested GET URL lifetime. The configured maximum is both the ceiling and the
-	// default: a caller may ask for a shorter lived link than the deployment allows - a
-	// reasonable thing to want for one that is about to be shared - but never a longer one.
-	getURLTTL := h.storeConfig.DownloadGetURLMaxTTL()
-	if raw := query.Get("ttl"); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil {
-			goutils.UpdateCodePositionInTags(logTags)
-			handlerError = err
-			errorMsg = "Query parameter 'ttl' must be an integer number of seconds"
-			respCode = http.StatusBadRequest
-			return
-		}
-		if parsed <= 0 {
-			msg := "Query parameter 'ttl' must be a positive number of seconds"
-			goutils.UpdateCodePositionInTags(logTags)
-			handlerError = goutils.NewValidationError(msg, nil, true)
-			errorMsg, respCode = msg, http.StatusBadRequest
-			return
-		}
-		if requested := time.Second * time.Duration(parsed); requested < getURLTTL {
-			getURLTTL = requested
-		}
+	// Parse the presign request and the requested GET URL lifetime
+	withGetURL, getURLTTL, msg, err := parseGetURLRequest(
+		r.URL.Query(), h.storeConfig.DownloadGetURLMaxTTL(),
+	)
+	if err != nil {
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError, errorMsg, respCode = err, msg, http.StatusBadRequest
+		return
 	}
 
 	entry, err := h.artifactMgr.GetArtifact(r.Context(), artifactID, nil)
@@ -634,7 +587,7 @@ func (h ArtifactAPIHandler) GetArtifact(w http.ResponseWriter, r *http.Request) 
 
 	var getURL *string
 	if withGetURL {
-		// Refused for an artifact whose backing object is gone - it has nothing servable, so a
+		// Refused for an artifact whose HEAD lost its content - it has nothing servable, so a
 		// URL minted for it would only resolve to a not-found (see DESIGN §7.1). Reported as a
 		// failure rather than answered with the URL quietly missing, which would read as a
 		// serialization gap instead of a refusal.
@@ -717,8 +670,8 @@ func (h ArtifactAPIHandler) DeleteArtifact(w http.ResponseWriter, r *http.Reques
 
 // UpdateArtifactName godoc
 // @Summary Change an artifact's name
-// @Description Change the name of an artifact. A pure DB update: the backing object key carries
-// @Description a random suffix rather than the name, so a rename never touches the object store.
+// @Description Change the name of an artifact. A pure DB update: object keys carry a random
+// @Description suffix rather than the name, so a rename never touches the object store.
 // @Description Names are unique within the parent workspace.
 // @tags management
 // @Produce json
@@ -885,6 +838,90 @@ func (h ArtifactAPIHandler) UpdateArtifactDescription(w http.ResponseWriter, r *
 }
 
 // ======================================================================================
+// Artifact CRUD - Update Artifact Version Limit
+
+// UpdateArtifactMaxVersions godoc
+// @Summary Change how many versions an artifact keeps
+// @Description Set the most versions an artifact keeps, or remove the limit. Without `max`, the
+// @Description limit is removed and every version is kept; there is no deployment default. A
+// @Description limit lower than the artifact's version count prunes the oldest versions at once.
+// @Description HEAD is never pruned. A pruned version's object is reclaimed later by the
+// @Description maintenance loop. The artifact's revision does not change.
+// @tags management
+// @Produce json
+// @Param X-Request-ID header string false "Request ID"
+// @Param artifactID path string true "Artifact ID"
+// @Param max query int false "The most versions to keep, at least 1. Leave out to remove the limit."
+// @Success 200 {object} ArtifactEntryResponse "success"
+// @Failure 400 {object} goutils.RestAPIBaseResponse "error"
+// @Failure 403 {object} goutils.RestAPIBaseResponse "error"
+// @Failure 404 {string} string "error"
+// @Failure 500 {object} goutils.RestAPIBaseResponse "error"
+// @Router /v1/artifacts/{artifactID}/max-versions [put]
+func (h ArtifactAPIHandler) UpdateArtifactMaxVersions(w http.ResponseWriter, r *http.Request) {
+	var respCode int
+	var response interface{}
+	var handlerError error
+	var errorMsg string
+	logTags := h.GetLogTagsForContext(r.Context())
+	defer func() {
+		if handlerError != nil {
+			logAPIHandlerError(logTags, handlerError, errorMsg)
+			response = h.GetStdRESTErrorMsg(
+				r.Context(), respCode, errorMsg, handlerError.Error(),
+			)
+		}
+		if err := h.WriteRESTResponse(w, respCode, response, nil); err != nil {
+			log.
+				WithError(err).
+				WithFields(goutils.UpdateCodePositionInTags(logTags)).
+				Error("Failed to form response")
+		}
+	}()
+
+	artifactID := mux.Vars(r)["artifactID"]
+
+	// Parse the new limit. Without one, the limit is removed and every version is kept.
+	var maxVersions *int
+	if raw := r.URL.Query().Get("max"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			goutils.UpdateCodePositionInTags(logTags)
+			handlerError = err
+			errorMsg = "Query parameter 'max' must be an integer"
+			respCode = http.StatusBadRequest
+			return
+		}
+		if parsed < 1 {
+			msg := "Query parameter 'max' must be at least 1"
+			goutils.UpdateCodePositionInTags(logTags)
+			handlerError = goutils.NewValidationError(msg, nil, true)
+			errorMsg, respCode = msg, http.StatusBadRequest
+			return
+		}
+		maxVersions = &parsed
+	}
+
+	// Apply the new limit
+	updated, err := h.artifactMgr.UpdateArtifactVersionLimit(
+		r.Context(), artifactID, maxVersions, nil,
+	)
+	if err != nil {
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError = err
+		errorMsg = fmt.Sprintf("Failed to update artifact %s version limit", artifactID)
+		respCode = mapErrorToStatus(err)
+		return
+	}
+
+	// Return the updated artifact
+	respCode = http.StatusOK
+	response = ArtifactEntryResponse{
+		RestAPIBaseResponse: h.GetStdRESTSuccessMsg(r.Context()), Artifact: updated,
+	}
+}
+
+// ======================================================================================
 // Artifact Content - Update Content From Staging
 
 // UpdateArtifactContentRequest parameters to replace an artifact's content from a staged object
@@ -979,7 +1016,7 @@ func (h ArtifactAPIHandler) UpdateArtifactContent(w http.ResponseWriter, r *http
 	}
 
 	// The manager works from the resolved entry - it carries the parent workspace the staging
-	// key is verified against, and the object key that gets repointed.
+	// key is verified against.
 	entry, err := h.artifactMgr.GetArtifact(r.Context(), artifactID, nil)
 	if err != nil {
 		goutils.UpdateCodePositionInTags(logTags)
@@ -996,6 +1033,311 @@ func (h ArtifactAPIHandler) UpdateArtifactContent(w http.ResponseWriter, r *http
 		goutils.UpdateCodePositionInTags(logTags)
 		handlerError = err
 		errorMsg = fmt.Sprintf("Failed to update artifact %s content", artifactID)
+		respCode = mapErrorToStatus(err)
+		return
+	}
+
+	// Return the updated artifact
+	respCode = http.StatusOK
+	response = ArtifactEntryResponse{
+		RestAPIBaseResponse: h.GetStdRESTSuccessMsg(r.Context()), Artifact: updated,
+	}
+}
+
+// ======================================================================================
+// Artifact Versions - List Versions
+
+// ArtifactVersionListResponse response containing a list of an artifact's versions
+type ArtifactVersionListResponse struct {
+	goutils.RestAPIBaseResponse
+	// HeadVersionID ID of the artifact's HEAD version
+	HeadVersionID string `json:"head_version_id" validate:"required"`
+	// Versions the artifact's versions, oldest first, each with the storage object holding its
+	// bytes
+	Versions []models.ArtifactVersionWithObject `json:"versions,omitempty" validate:"omitempty,dive"`
+}
+
+// ListArtifactVersions godoc
+// @Summary List an artifact's versions
+// @Description List the versions of an artifact, oldest first, each with the storage object
+// @Description holding its bytes. Metadata only. The response names the HEAD version. The
+// @Description state filter selects versions by whether they still have their storage object:
+// @Description it defaults to ANY, so the whole history is listed, and a version whose bytes
+// @Description were lost has a null object.
+// @tags management
+// @Produce json
+// @Param X-Request-ID header string false "Request ID"
+// @Param artifactID path string true "Artifact ID"
+// @Param state query string false "Filter by whether the version has its content, defaults to ANY" Enums(PRESENT, MISSING, ANY)
+// @Param offset query int false "Number of leading entries to skip"
+// @Param limit query int false "Max number of entries to return"
+// @Success 200 {object} ArtifactVersionListResponse "success"
+// @Failure 400 {object} goutils.RestAPIBaseResponse "error"
+// @Failure 403 {object} goutils.RestAPIBaseResponse "error"
+// @Failure 404 {string} string "error"
+// @Failure 500 {object} goutils.RestAPIBaseResponse "error"
+// @Router /v1/artifacts/{artifactID}/versions [get]
+func (h ArtifactAPIHandler) ListArtifactVersions(w http.ResponseWriter, r *http.Request) {
+	var respCode int
+	var response interface{}
+	var handlerError error
+	var errorMsg string
+	logTags := h.GetLogTagsForContext(r.Context())
+	defer func() {
+		if handlerError != nil {
+			logAPIHandlerError(logTags, handlerError, errorMsg)
+			response = h.GetStdRESTErrorMsg(
+				r.Context(), respCode, errorMsg, handlerError.Error(),
+			)
+		}
+		if err := h.WriteRESTResponse(w, respCode, response, nil); err != nil {
+			log.
+				WithError(err).
+				WithFields(goutils.UpdateCodePositionInTags(logTags)).
+				Error("Failed to form response")
+		}
+	}()
+
+	artifactID := mux.Vars(r)["artifactID"]
+
+	query := r.URL.Query()
+	var filters db.ArtifactVersionQueryFilter
+
+	// Parse pagination parameters
+	page, msg, err := parsePagination(query)
+	if err != nil {
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError, errorMsg, respCode = err, msg, http.StatusBadRequest
+		return
+	}
+	filters.CommonListEntryQueryFilter = page
+
+	// Parse the state filter: whether the version has its content. Unlike the artifact
+	// listing, it defaults to `ANY`: a version history is most useful complete, and a version
+	// whose bytes were lost shows as one with no object (see DESIGN §7.1).
+	filters.ObjectState, msg, err = parseObjectStateFilter(query, models.HeadObjectStateAny)
+	if err != nil {
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError, errorMsg, respCode = err, msg, http.StatusBadRequest
+		return
+	}
+
+	{
+		t, _ := json.Marshal(&filters)
+		log.
+			WithFields(goutils.UpdateCodePositionInTags(logTags)).
+			WithField("filters", string(t)).
+			Debug("Listing artifact versions")
+	}
+
+	artifact, versions, err := h.artifactMgr.ListArtifactVersions(
+		r.Context(), artifactID, filters, nil,
+	)
+	if err != nil {
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError = err
+		errorMsg = fmt.Sprintf("Failed to list artifact %s versions", artifactID)
+		respCode = mapErrorToStatus(err)
+		return
+	}
+
+	// Return the versions
+	respCode = http.StatusOK
+	response = ArtifactVersionListResponse{
+		RestAPIBaseResponse: h.GetStdRESTSuccessMsg(r.Context()),
+		HeadVersionID:       artifact.CurrentVersionID,
+		Versions:            versions,
+	}
+}
+
+// ======================================================================================
+// Artifact Versions - Get One Version
+
+// ArtifactVersionDetailResponse response containing one artifact version, optionally with a
+// download URL
+type ArtifactVersionDetailResponse struct {
+	goutils.RestAPIBaseResponse
+	// Version the artifact version, with the storage object holding its bytes
+	Version models.ArtifactVersionWithObject `json:"version" validate:"required"`
+	// GetURL a presigned GET URL for the version's content, present only when one was
+	// requested. Minted forcing `Content-Disposition: attachment`, so a browser opening it
+	// downloads the content rather than rendering it (see DESIGN §6.5).
+	GetURL *string `json:"get_url,omitempty"`
+}
+
+// GetArtifactVersion godoc
+// @Summary Get one version of an artifact
+// @Description Fetch one version of an artifact, with the storage object holding its bytes.
+// @Description The version must belong to the artifact; a version of another artifact is not
+// @Description found. With `?presign`, a short lived GET URL for the version's content is
+// @Description minted alongside the metadata. Only a version that has its storage object can be
+// @Description served, so requesting a URL for one whose content was lost is a conflict.
+// @tags management
+// @Produce json
+// @Param X-Request-ID header string false "Request ID"
+// @Param artifactID path string true "Artifact ID"
+// @Param versionID path string true "Artifact version ID"
+// @Param presign query bool false "Also mint a presigned GET URL for the version's content"
+// @Param ttl query int false "Requested GET URL lifetime in seconds, capped by the deployment's configured maximum"
+// @Success 200 {object} ArtifactVersionDetailResponse "success"
+// @Failure 400 {object} goutils.RestAPIBaseResponse "error"
+// @Failure 403 {object} goutils.RestAPIBaseResponse "error"
+// @Failure 404 {string} string "error"
+// @Failure 409 {object} goutils.RestAPIBaseResponse "error"
+// @Failure 500 {object} goutils.RestAPIBaseResponse "error"
+// @Router /v1/artifacts/{artifactID}/versions/{versionID} [get]
+func (h ArtifactAPIHandler) GetArtifactVersion(w http.ResponseWriter, r *http.Request) {
+	var respCode int
+	var response interface{}
+	var handlerError error
+	var errorMsg string
+	logTags := h.GetLogTagsForContext(r.Context())
+	defer func() {
+		if handlerError != nil {
+			logAPIHandlerError(logTags, handlerError, errorMsg)
+			response = h.GetStdRESTErrorMsg(
+				r.Context(), respCode, errorMsg, handlerError.Error(),
+			)
+		}
+		if err := h.WriteRESTResponse(w, respCode, response, nil); err != nil {
+			log.
+				WithError(err).
+				WithFields(goutils.UpdateCodePositionInTags(logTags)).
+				Error("Failed to form response")
+		}
+	}()
+
+	artifactID := mux.Vars(r)["artifactID"]
+	versionID := mux.Vars(r)["versionID"]
+
+	// Parse the presign request and the requested GET URL lifetime
+	withGetURL, getURLTTL, msg, err := parseGetURLRequest(
+		r.URL.Query(), h.storeConfig.DownloadGetURLMaxTTL(),
+	)
+	if err != nil {
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError, errorMsg, respCode = err, msg, http.StatusBadRequest
+		return
+	}
+
+	// The artifact ID checks that the version belongs to it
+	version, err := h.artifactMgr.GetArtifactVersion(r.Context(), artifactID, versionID, nil)
+	if err != nil {
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError = err
+		errorMsg = fmt.Sprintf("Failed to fetch artifact %s version %s", artifactID, versionID)
+		respCode = mapErrorToStatus(err)
+		return
+	}
+
+	var getURL *string
+	if withGetURL {
+		// Refused for a version whose bytes were lost - it has nothing servable, so a URL
+		// minted for it would only resolve to a not-found.
+		minted, err := h.artifactMgr.GenerateGetURLForVersion(r.Context(), version, getURLTTL)
+		if err != nil {
+			goutils.UpdateCodePositionInTags(logTags)
+			handlerError = err
+			errorMsg = fmt.Sprintf(
+				"Failed to mint a GET URL for artifact %s version %s", artifactID, versionID,
+			)
+			respCode = mapErrorToStatus(err)
+			return
+		}
+		getURL = &minted
+	}
+
+	// Return the version
+	respCode = http.StatusOK
+	response = ArtifactVersionDetailResponse{
+		RestAPIBaseResponse: h.GetStdRESTSuccessMsg(r.Context()),
+		Version:             version,
+		GetURL:              getURL,
+	}
+}
+
+// ======================================================================================
+// Artifact Versions - Move HEAD
+
+// MoveArtifactHead godoc
+// @Summary Change an artifact's HEAD version
+// @Description Move an artifact's HEAD to one of its existing versions. The version must belong
+// @Description to the artifact, and must still have its storage object. A pure DB update: the
+// @Description version's object already exists. Every move raises the artifact's revision by
+// @Description one, even a move to the version already at HEAD. With `revision`, the move only
+// @Description happens while the artifact is still at that revision; otherwise it is a
+// @Description conflict. Without it, the move is last-writer-wins.
+// @tags management
+// @Produce json
+// @Param X-Request-ID header string false "Request ID"
+// @Param artifactID path string true "Artifact ID"
+// @Param version query string true "ID of the version to make HEAD"
+// @Param revision query int false "Only move HEAD while the artifact is at this revision"
+// @Success 200 {object} ArtifactEntryResponse "success"
+// @Failure 400 {object} goutils.RestAPIBaseResponse "error"
+// @Failure 403 {object} goutils.RestAPIBaseResponse "error"
+// @Failure 404 {string} string "error"
+// @Failure 409 {object} goutils.RestAPIBaseResponse "error"
+// @Failure 500 {object} goutils.RestAPIBaseResponse "error"
+// @Router /v1/artifacts/{artifactID}/current-version [put]
+func (h ArtifactAPIHandler) MoveArtifactHead(w http.ResponseWriter, r *http.Request) {
+	var respCode int
+	var response interface{}
+	var handlerError error
+	var errorMsg string
+	logTags := h.GetLogTagsForContext(r.Context())
+	defer func() {
+		if handlerError != nil {
+			logAPIHandlerError(logTags, handlerError, errorMsg)
+			response = h.GetStdRESTErrorMsg(
+				r.Context(), respCode, errorMsg, handlerError.Error(),
+			)
+		}
+		if err := h.WriteRESTResponse(w, respCode, response, nil); err != nil {
+			log.
+				WithError(err).
+				WithFields(goutils.UpdateCodePositionInTags(logTags)).
+				Error("Failed to form response")
+		}
+	}()
+
+	artifactID := mux.Vars(r)["artifactID"]
+	query := r.URL.Query()
+
+	// Parse the target version
+	versionID := query.Get("version")
+	if versionID == "" {
+		msg := "Query parameter 'version' is required"
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError = goutils.NewValidationError(msg, nil, true)
+		errorMsg, respCode = msg, http.StatusBadRequest
+		return
+	}
+
+	// Parse the expected revision. Its lower bound is checked by the persistence layer, which
+	// reports an invalid revision as a validation failure.
+	var expectedRevision *int64
+	if raw := query.Get("revision"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			goutils.UpdateCodePositionInTags(logTags)
+			handlerError = err
+			errorMsg = "Query parameter 'revision' must be an integer"
+			respCode = http.StatusBadRequest
+			return
+		}
+		expectedRevision = &parsed
+	}
+
+	updated, err := h.artifactMgr.MoveArtifactHead(
+		r.Context(), artifactID, versionID, expectedRevision, nil,
+	)
+	if err != nil {
+		goutils.UpdateCodePositionInTags(logTags)
+		handlerError = err
+		errorMsg = fmt.Sprintf(
+			"Failed to move artifact %s HEAD to version %s", artifactID, versionID,
+		)
 		respCode = mapErrorToStatus(err)
 		return
 	}
@@ -1154,7 +1496,7 @@ type UpdateArtifactFromVolumeRequest struct {
 // @Description Replace an existing artifact's content from a file resident in its workspace's
 // @Description persistent volume. The same two sidecar flow as saving a new one, over the
 // @Description update core path. Synchronous and blocking. Requires a provisioned volume. An
-// @Description artifact quarantined as MISSING_OBJECT is a legitimate target - re-uploading its
+// @Description artifact whose HEAD lost its content is a legitimate target - re-uploading its
 // @Description content is how one is repaired.
 // @tags management
 // @Accept json

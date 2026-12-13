@@ -32,7 +32,7 @@ type StagingUploadBundle struct {
 type TextArtifactContent struct {
 	// Artifact the artifact entry the content was read from. Its revision is the one the
 	// content belongs to, so it is what a strict edit passes as its base revision.
-	Artifact models.Artifact
+	Artifact models.ArtifactWithHead
 	// Content the requested lines verbatim, with LF line endings. It is an exact substring of
 	// the artifact's LF content, so any part of it can be used as an edit's `old_text`.
 	Content string
@@ -92,21 +92,25 @@ type Manager interface {
 		In preparation, the function verified the staging object key is a valid for objects staged
 		for this particular workspace; this is based on object key prefix matching.
 
-		Once verified, it then extract basic information regarding object from the staged object
-		  - object size
-		  - object MIME type - computed using a portion of the object data with a magic number library
+		Once verified, it reads the staged object's size and SHA-256 checksum. Every staging path
+		sets the checksum; an object without one is refused.
 
-		With that information, a final storage object key for this workspace is defined, and the
-		staging object is copied into storage object key with the computed MIME type.
+		The checksum is then looked up. When a storage object already holds the content, the new
+		artifact's first version uses it, and nothing is sniffed or copied. Otherwise the object's
+		MIME type is computed from a portion of its data with a magic number library, and the
+		staging object is copied to a new final storage object key with that MIME type.
 
-		Finally, a new artifact entry is defined in that workspace.
+		Finally, in one transaction, any copy is recorded as a storage object, and a new artifact
+		entry is defined in that workspace with a first version on the storage object. If another
+		upload of the same content recorded a storage object since the lookup, the artifact uses
+		it instead, and the new copy is left unreferenced (see DESIGN §6.1).
 
 		The order is load-bearing: copy, then insert, then a best-effort staging delete. Inserting
 		before the copy would leave a row pointing at nothing, so it is never done. The accepted
 		consequence runs the other way - a failure between the copy and the insert, including a
 		rollback of an enclosing `activeSession`, leaves the final object unreferenced. That is by
-		design; the object-reaping GC reclaims it as an aged final object with no backing row (see
-		DESIGN §6.1, §8.2.1).
+		design; the object-reaping GC reclaims it as an aged final object with no storage object
+		entry (see DESIGN §6.1, §8.2.1).
 
 		The parent workspace is taken as already resolved by the caller and is not re-read here; the
 		foreign key constraint remains the real guard (see DESIGN §7.5).
@@ -130,37 +134,45 @@ type Manager interface {
 		name string,
 		description *string,
 		activeSession db.Database,
-	) (models.Artifact, error)
+	) (models.ArtifactWithHead, error)
 
 	/*
 		UpdateArtifactContent replace an existing artifact's content with a newly staged object.
 
 		This is `RegisterNewArtifact` minus the insert: the artifact entry already exists, so the
-		function only needs to determine the newly staged object's size and MIME type, copy it
-		into a new final storage object key, and repoint the entry at it (see DESIGN §6.3).
+		function only needs to measure the newly staged object, find or make the storage object
+		holding its content, and add a new version on it that becomes HEAD (see DESIGN §6.3).
+
+		The checksum is looked up twice, before anything is sniffed or copied:
+		  - When one of the artifact's own versions already holds the content, HEAD moves to
+		    that version, and nothing else happens: no new version, no sniff, no copy. HEAD
+		    moves even when the version is already HEAD, so the revision still goes up by one.
+		  - Otherwise, as at registration, content cairn already holds is used, with no sniff
+		    and no copy. Content it does not hold yet has its MIME type sniffed, and is copied
+		    into a new final storage object key and recorded as a storage object.
 
 		Every pre-copy check `RegisterNewArtifact` performs applies here unchanged - the staging
 		object key is verified as belonging to this artifact's workspace, and the object's
 		measured size is checked against the single-PUT size cap before anything is copied, so an
 		over-cap object never reaches the entry (see DESIGN §7.5).
 
-		The content is always copied to a NEW final object key rather than over the existing one.
-		The entry is then flipped to the new key in a single update, so a reader never observes it
-		pointing at a half-written object. The old object is left behind by design; the
-		object-reaping GC reclaims it as an aged final object with no backing row (see DESIGN
-		§6.2, §6.3, §8.2.1).
+		Content that is copied always goes to a NEW final object key rather than over the
+		existing one.
+		HEAD then moves to the new version in a single update, so a reader never observes it
+		pointing at a half-written object. The old object stays, used by the old version (see
+		DESIGN §6.2, §6.3).
 
-		Concurrent updates are last-writer-wins. Each writer copies to its own new key, and the
-		final entry update decides the winner; the loser's object is reclaimed the same way. The
-		entry update carries no expected revision, so it is unguarded, though it still raises the
-		entry's revision (see DESIGN §7.5.2).
+		Concurrent updates are last-writer-wins. Each writer adds its own version, and the HEAD
+		update that runs last decides which one is HEAD. The update
+		carries no expected revision, so it is unguarded, though it still raises the entry's
+		revision (see DESIGN §7.5.2).
 
-		An artifact quarantined as `MISSING_OBJECT` is a legitimate target: re-uploading its bytes
-		is exactly how it is brought back into service. The state transition is validated by the
-		persistence layer, so no state gate is applied here.
+		An artifact whose HEAD lost its content is a legitimate target: re-uploading its bytes is
+		exactly how it is brought back into service, so no check on the HEAD's object is applied
+		here.
 
 			@param ctx context.Context - execution context
-			@param artifact models.Artifact - the artifact to update
+			@param artifact models.ArtifactWithHead - the artifact to update
 			@param stagingObjKey string - the staging object returned by `GetArtifactStagingPutURL`.
 			    The system expects the artifact entry's new data file is stored at this location
 			    already.
@@ -171,10 +183,10 @@ type Manager interface {
 	*/
 	UpdateArtifactContent(
 		ctx context.Context,
-		artifact models.Artifact,
+		artifact models.ArtifactWithHead,
 		stagingObjKey string,
 		activeSession db.Database,
-	) (models.Artifact, error)
+	) (models.ArtifactWithHead, error)
 
 	/*
 		StageTextBlob record a blob of plain text as a staging object within a workspace.
@@ -236,7 +248,7 @@ type Manager interface {
 		name string,
 		description *string,
 		activeSession db.Database,
-	) (models.Artifact, error)
+	) (models.ArtifactWithHead, error)
 
 	/*
 		StageUpdatedArtifactText make one attempt at editing a plain text artifact, staging the
@@ -273,14 +285,14 @@ type Manager interface {
 		edits []models.TextEdit,
 		baseRevision *int64,
 		activeSession db.Database,
-	) (models.Artifact, string, error)
+	) (models.ArtifactWithHead, string, error)
 
 	/*
 		EditTextArtifact apply a list of exact-text replacements to a plain text artifact.
 
 		Each attempt stages the edit with `StageUpdatedArtifactText`, then commits it as a
-		compare-and-swap: the entry is repointed at the edited content only while it is still at
-		the revision the edits were applied to (see DESIGN §7.5.2).
+		compare-and-swap: HEAD moves to a version on the edited content only while the entry is
+		still at the revision the edits were applied to (see DESIGN §7.5.2).
 
 		Without a base revision, a conflict starts the attempt over against the newer content,
 		up to the configured number of attempts. The edits are re-applied, so a concurrent
@@ -301,14 +313,14 @@ type Manager interface {
 	*/
 	EditTextArtifact(
 		ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64,
-	) (models.Artifact, error)
+	) (models.ArtifactWithHead, error)
 
 	/*
-		ListWorkspaceArtifacts list artifacts in a particular workspace
+		ListWorkspaceArtifacts list artifacts in a particular workspace, each with its HEAD
 
-		The filter's state selection is a listing option rather than a hardcoded filter: leaving it
-		empty returns artifacts in every state, and the caller decides what to surface - typically
-		`RECORDED`, or `MISSING_OBJECT` when triaging (see DESIGN §7.1).
+		The filter's HEAD object state is a listing option rather than a hardcoded filter:
+		leaving it unset returns every artifact, and the caller decides what to surface -
+		typically `PRESENT`, or `MISSING` when triaging lost content (see DESIGN §7.1).
 
 			@param ctx context.Context - execution context
 			@param workspace models.Workspace - workspace this is for
@@ -323,7 +335,7 @@ type Manager interface {
 		workspace models.Workspace,
 		filters db.ArtifactQueryFilter,
 		activeSession db.Database,
-	) ([]models.Artifact, error)
+	) ([]models.ArtifactWithHead, error)
 
 	/*
 		GetArtifact fetch a particular artifact
@@ -337,7 +349,7 @@ type Manager interface {
 	*/
 	GetArtifact(
 		ctx context.Context, artifactID string, activeSession db.Database,
-	) (models.Artifact, error)
+	) (models.ArtifactWithHead, error)
 
 	/*
 		GetArtifactByName fetch a particular artifact by name
@@ -355,29 +367,112 @@ type Manager interface {
 	*/
 	GetArtifactByName(
 		ctx context.Context, workspace models.Workspace, name string, activeSession db.Database,
-	) (models.Artifact, error)
+	) (models.ArtifactWithHead, error)
 
 	/*
 		GenerateGetURLForArtifact generate a GET URL for a particular artifact
 
 		The caller need to specify a valid TTL for the GET URL.
 
-		Only a `RECORDED` artifact can be served: one quarantined as `MISSING_OBJECT` has no backing
-		object, so a URL minted for it would only resolve to a not-found at fetch time (see DESIGN
-		§7.1).
+		Only an artifact whose HEAD has its storage object can be served: one whose HEAD lost its
+		content has no object, so a URL minted for it would only resolve to a not-found at fetch
+		time (see DESIGN §7.1).
 
 		Every URL is minted forcing `Content-Disposition: attachment`, with no branch on who
 		consumes it. Minting time is what makes this hold - the disposition is a signed query
 		parameter, so neither an uploader nor a sidecar can undermine it (see DESIGN §6.5).
 
 			@param ctx context.Context - execution context
-			@param artifact models.Artifact - artifact this is for
+			@param artifact models.ArtifactWithHead - artifact this is for
 			@param ttl time.Duration - the TTL for the artifact GET URL
 			@returns the GET URL
 	*/
 	GenerateGetURLForArtifact(
-		ctx context.Context, artifact models.Artifact, ttl time.Duration,
+		ctx context.Context, artifact models.ArtifactWithHead, ttl time.Duration,
 	) (string, error)
+
+	/*
+		ListArtifactVersions list the versions of an artifact, oldest first, each with the
+		storage object holding its bytes
+
+		The artifact is read first, in the same session, so an unknown artifact is a not-found
+		rather than an empty list. It is returned with the versions, so the caller can tell
+		which one is HEAD.
+
+		The filter's object state is a listing option: leaving it unset returns every version.
+
+			@param ctx context.Context - execution context
+			@param artifactID string - ID of the artifact
+			@param filters db.ArtifactVersionQueryFilter - query filtering conditions. Its
+			    artifact ID is replaced with artifactID.
+			@param activeSession db.Database - if set, this is an existing open DB persistence
+			    layer transaction, and function will perform additional persistence operations
+			    within it.
+			@returns the artifact, and the list of its versions
+	*/
+	ListArtifactVersions(
+		ctx context.Context,
+		artifactID string,
+		filters db.ArtifactVersionQueryFilter,
+		activeSession db.Database,
+	) (models.ArtifactWithHead, []models.ArtifactVersionWithObject, error)
+
+	/*
+		GetArtifactVersion fetch one version of an artifact, with the storage object holding its
+		bytes
+
+		The version must belong to the artifact. Another artifact's version is, for this
+		artifact, a version that does not exist, so it is a not-found.
+
+			@param ctx context.Context - execution context
+			@param artifactID string - ID of the artifact the version belongs to
+			@param versionID string - ID of the version to fetch
+			@param activeSession db.Database - if set, this is an existing open DB persistence
+			    layer transaction, and function will perform additional persistence operations
+			    within it.
+			@returns the artifact version
+	*/
+	GetArtifactVersion(
+		ctx context.Context, artifactID string, versionID string, activeSession db.Database,
+	) (models.ArtifactVersionWithObject, error)
+
+	/*
+		GenerateGetURLForVersion generate a GET URL for one version of an artifact
+
+		The caller need to specify a valid TTL for the GET URL.
+
+		Only a version that has its storage object can be served: one whose bytes were lost has
+		no object, so a URL minted for it would only resolve to a not-found at fetch time.
+
+		Like `GenerateGetURLForArtifact`, every URL is minted forcing `Content-Disposition:
+		attachment` (see DESIGN §6.5).
+
+			@param ctx context.Context - execution context
+			@param version models.ArtifactVersionWithObject - the version to serve
+			@param ttl time.Duration - the TTL for the GET URL
+			@returns the GET URL
+	*/
+	GenerateGetURLForVersion(
+		ctx context.Context, version models.ArtifactVersionWithObject, ttl time.Duration,
+	) (string, error)
+
+	/*
+		ListStorageObjects list the storage objects cairn holds, oldest first
+
+		A storage object belongs to no workspace, so the listing covers the whole deployment
+		(see DESIGN §2.3). Storage objects are cairn's own: a caller can list them, but never
+		makes a version on one directly.
+
+			@param ctx context.Context - execution context
+			@param filters db.StorageObjectQueryFilter - query filtering conditions
+			@param activeSession db.Database - if set, this is an existing open DB persistence
+			    layer transaction, and function will perform additional persistence operations
+			    within it.
+			@returns list of storage objects
+	*/
+	ListStorageObjects(
+		ctx context.Context, filters db.StorageObjectQueryFilter, activeSession db.Database,
+	) ([]models.StorageObject, error)
 
 	/*
 		ReadTextArtifactContent read a range of lines from a plain text artifact.
@@ -392,20 +487,20 @@ type Manager interface {
 		against the newer entry, up to the configured number of attempts.
 
 			@param ctx context.Context - execution context
-			@param artifact models.Artifact - the artifact to read
+			@param artifact models.ArtifactWithHead - the artifact to read
 			@param offset int - 1-based number of the first line to return
 			@param limit *int - if set, the most lines to return; otherwise every line from offset
 			@returns the selected lines and the entry they were read from
 	*/
 	ReadTextArtifactContent(
-		ctx context.Context, artifact models.Artifact, offset int, limit *int,
+		ctx context.Context, artifact models.ArtifactWithHead, offset int, limit *int,
 	) (TextArtifactContent, error)
 
 	/*
 		RenameArtifact change an artifact's name.
 
-		A pure DB update - the backing object key carries a random suffix rather than the name, so
-		a rename never touches the object store (see DESIGN §2.2).
+		A pure DB update - object keys carry a random suffix rather than the name, so a rename
+		never touches the object store (see DESIGN §2.2).
 
 		Names are unique within the parent workspace, and that constraint is the real guard: a
 		collision surfaces as a persistence failure rather than being pre-checked here.
@@ -420,7 +515,7 @@ type Manager interface {
 	*/
 	RenameArtifact(
 		ctx context.Context, artifactID string, newName string, activeSession db.Database,
-	) (models.Artifact, error)
+	) (models.ArtifactWithHead, error)
 
 	/*
 		UpdateArtifactDescription change an artifact's description
@@ -438,16 +533,70 @@ type Manager interface {
 		artifactID string,
 		newDescription *string,
 		activeSession db.Database,
-	) (models.Artifact, error)
+	) (models.ArtifactWithHead, error)
 
 	/*
-		DeleteArtifact delete an artifact entry.
+		UpdateArtifactVersionLimit change the most versions an artifact keeps.
+
+		nil removes the limit, and every version is kept. A limit lower than the artifact's
+		version count prunes the oldest versions at once, in the same transaction. HEAD is
+		never pruned. A pruned version's storage object stays until maintenance removes it (see
+		DESIGN §2.2, §8.2.1). The artifact's revision does not change.
+
+			@param ctx context.Context - execution context
+			@param artifactID string - ID of artifact to update
+			@param maxVersions *int - the most versions the artifact keeps; nil keeps every
+			    version. When set, it must be at least 1.
+			@param activeSession db.Database - if set, this is an existing open DB persistence
+			    layer transaction, and function will perform additional persistence operations
+			    within it.
+			@returns the artifact entry with its new version limit
+	*/
+	UpdateArtifactVersionLimit(
+		ctx context.Context,
+		artifactID string,
+		maxVersions *int,
+		activeSession db.Database,
+	) (models.ArtifactWithHead, error)
+
+	/*
+		MoveArtifactHead move an artifact's HEAD to one of its existing versions.
+
+		The version must belong to the artifact; another artifact's version is a not-found. A
+		version whose bytes were lost is refused with a `ConsistencyError`. Every move,
+		including one to the version already at HEAD, raises the revision by one (see DESIGN
+		§7.5.2).
+
+		With an expected revision, the move is a compare-and-swap: an artifact that has moved
+		past it is left untouched, and an `ArtifactRevisionConflictError` is returned. Without
+		one, the move is last-writer-wins.
+
+			@param ctx context.Context - execution context
+			@param artifactID string - ID of the artifact
+			@param versionID string - ID of the version to make HEAD
+			@param expectedRevision *int64 - if set, only move HEAD while the artifact is still
+			    at this revision
+			@param activeSession db.Database - if set, this is an existing open DB persistence
+			    layer transaction, and function will perform additional persistence operations
+			    within it.
+			@returns the artifact entry with its new HEAD
+	*/
+	MoveArtifactHead(
+		ctx context.Context,
+		artifactID string,
+		versionID string,
+		expectedRevision *int64,
+		activeSession db.Database,
+	) (models.ArtifactWithHead, error)
+
+	/*
+		DeleteArtifact delete an artifact entry, and its versions with it.
 
 		Idempotent - deleting an absent entry is a no-op.
 
-		No object-store interaction: the object the entry referenced is left in the store and
-		reclaimed later by the object-reaping GC. Deleting it here would place a second reclaimer
-		alongside the GC, and the DB is what is authoritative for what exists (see DESIGN §2.2.1,
+		No object-store interaction: the storage objects its versions used stay, both their
+		entries and their bytes. Deleting them here would place a second reclaimer alongside
+		maintenance, and the DB is what is authoritative for what exists (see DESIGN §2.2.1,
 		§4.1, §8.2.1).
 
 			@param ctx context.Context - execution context
@@ -600,14 +749,15 @@ func (m *managerImpl) newStagingObjectKey(workspaceID string) string {
 	)
 }
 
-// newStoreObjectKey define a new final storage object key within a workspace's namespace.
+// newStoreObjectKey define a new final storage object key.
 //
-// Every write mints a fresh key — an update copies to a NEW key and flips the row over to
-// it, never editing an object in place (see DESIGN §6.2, §6.3).
-func (m *managerImpl) newStoreObjectKey(workspaceID string) string {
-	return filepath.Join(
-		m.storeConfig.Prefix.WorkspaceStoreKeyPrefix(workspaceID), ulid.Make().String(),
-	)
+// The key carries no workspace ID. The checksum is unique across all workspaces, so a storage
+// object can be shared by artifacts in any of them (see DESIGN §2.3).
+//
+// Every write mints a fresh random key, and a key is never reused — an update copies to a NEW
+// key and adds a version on it, never editing an object in place (see DESIGN §6.2, §6.3).
+func (m *managerImpl) newStoreObjectKey() string {
+	return filepath.Join(m.storeConfig.Prefix.StoreKeyPrefix(), ulid.Make().String())
 }
 
 // verifyStagingKeyOwnership verify a caller-supplied staging object key was issued for this
@@ -673,52 +823,52 @@ func isRevisionConflict(err error) bool {
 /*
 readTextObject fetch a plain text artifact's content from the object store.
 
-The checks that need no content come first - the entry must be `RECORDED`, carry a text MIME
-type, and fit under the text size cap - so refusing a non-text or oversized artifact costs
+The checks that need no content come first - the HEAD must have its storage object, of a
+text MIME type, under the text size cap - so refusing a non-text or oversized artifact costs
 nothing.
 
-A failed fetch is not taken at face value. The reaper ages an object by when it was written,
-not by when it lost its entry, so an update that lands while this read is in flight can
-orphan the very object being read, and the next sweep may delete it (see DESIGN §8.2.1). The
-entry is read again to tell that apart: if it now points at a different object, the failure
-is reported as a revision conflict, which a caller can start over on. Otherwise the fetch
-failure stands.
+A failed fetch is not taken at face value. The entry may have changed while the fetch was in
+flight: HEAD may have moved, or its bytes may have been found lost. The entry is read again
+to tell that apart: if its HEAD now has a different storage object, or none, the failure is
+reported as a revision conflict, which a caller can start over on. The next attempt then
+reads the new HEAD, or refuses the lost content. Otherwise the fetch failure stands.
 
 	@param ctx context.Context - execution context
-	@param entry models.Artifact - the artifact entry whose content to fetch
+	@param entry models.ArtifactWithHead - the artifact entry whose HEAD content to fetch
 	@param activeSession db.Database - if set, this is an existing open DB persistence
 	    layer transaction, and function will perform additional persistence operations
 	    within it.
 	@returns the content, not yet checked for being plain text
 */
 func (m *managerImpl) readTextObject(
-	ctx context.Context, entry models.Artifact, activeSession db.Database,
+	ctx context.Context, entry models.ArtifactWithHead, activeSession db.Database,
 ) ([]byte, error) {
-	if entry.State != models.ArtifactStateRecorded {
+	object := entry.HeadObject
+	if object == nil {
 		return nil, goutils.NewConsistencyError(
 			fmt.Sprintf(
-				"artifact %s is '%s'; only a '%s' artifact has content to read",
-				entry.ID, entry.State, models.ArtifactStateRecorded,
+				"artifact %s HEAD version %s lost its content; there is nothing to read",
+				entry.ID, entry.Head.ID,
 			), nil, true,
 		)
 	}
 
-	if !isTextMIMEType(entry.MIMEType) {
+	if !isTextMIMEType(object.MIMEType) {
 		return nil, goutils.NewBadInputError(
 			fmt.Sprintf(
-				"artifact %s is '%s', not a plain text artifact", entry.ID, entry.MIMEType,
+				"artifact %s is '%s', not a plain text artifact", entry.ID, object.MIMEType,
 			), nil, true,
 		)
 	}
 
 	subject := fmt.Sprintf("artifact %s", entry.ID)
-	if err := m.enforceTextSizeCap(entry.Size, subject); err != nil {
+	if err := m.enforceTextSizeCap(object.Size, subject); err != nil {
 		return nil, err
 	}
 
-	content, fetchErr := m.fetchObjectContent(ctx, entry.ObjectKey, m.storeConfig.MaxTextSizeBytes)
+	content, fetchErr := m.fetchObjectContent(ctx, object.ObjectKey, m.storeConfig.MaxTextSizeBytes)
 	if fetchErr == nil {
-		// The entry's size was checked above, but what arrived is what is held in memory.
+		// The object's size was checked above, but what arrived is what is held in memory.
 		if err := m.enforceTextSizeCap(int64(len(content)), subject); err != nil {
 			return nil, err
 		}
@@ -729,10 +879,10 @@ func (m *managerImpl) readTextObject(
 	if err != nil {
 		return nil, err
 	}
-	if current.ObjectKey != entry.ObjectKey {
+	if current.HeadObject == nil || current.HeadObject.ID != object.ID {
 		return nil, models.NewArtifactRevisionConflictError(
 			fmt.Sprintf(
-				"artifact %s moved from revision %d to %d while its content was being read",
+				"artifact %s HEAD content changed while it was being read (revision %d, now %d)",
 				entry.ID, entry.Revision, current.Revision,
 			),
 			goutils.NewConsistencyError(

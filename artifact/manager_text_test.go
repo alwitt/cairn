@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strings"
 	"testing"
 
@@ -13,7 +14,6 @@ import (
 	mockdb "github.com/alwitt/cairn/mocks/db"
 	"github.com/alwitt/cairn/models"
 	"github.com/alwitt/goutils"
-	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 )
@@ -38,25 +38,22 @@ func storeKeyArg() any {
 	})
 }
 
-// sampleTextArtifact a RECORDED plain text artifact entry holding content, at a revision.
+// sampleTextArtifact a plain text artifact entry whose HEAD holds content, at a revision.
 func sampleTextArtifact(
 	workspace models.Workspace, content string, revision int64,
-) models.Artifact {
+) models.ArtifactWithHead {
 	entry := sampleArtifact(workspace, "unit-test-text-artifact")
-	entry.Size = int64(len(content))
+	entry.HeadObject.Size = int64(len(content))
 	entry.Revision = revision
 	return entry
 }
 
-// atNewRevision the same artifact after another writer committed new content: a new backing
-// object, one revision higher.
-func atNewRevision(entry models.Artifact, content string) models.Artifact {
-	entry.ObjectKey = fmt.Sprintf(
-		"%s/%s/%s", unitTestStorePrefix, entry.WorkspaceID, ulid.Make().String(),
-	)
-	entry.Size = int64(len(content))
-	entry.Revision++
-	return entry
+// atNewRevision the same artifact after another writer committed new content: a new HEAD
+// version on a new storage object, one revision higher.
+func atNewRevision(entry models.ArtifactWithHead, content string) models.ArtifactWithHead {
+	moved := withNewContent(entry)
+	moved.HeadObject.Size = int64(len(content))
+	return moved
 }
 
 // revisionConflict the error the persistence layer returns when a guarded update finds the entry
@@ -69,16 +66,16 @@ func revisionConflict(artifactID string) error {
 	)
 }
 
-// expectEntryRead arrange for one artifact entry read, in its own transaction.
+// expectEntryRead arrange for one read of an artifact with its HEAD, in its own transaction.
 func expectEntryRead(
-	mocks unitTestManagerMocks, mockDatabase *mockdb.Database, entry models.Artifact,
+	mocks unitTestManagerMocks, mockDatabase *mockdb.Database, entry models.ArtifactWithHead,
 ) {
 	mocks.persistence.EXPECT().
 		UseDatabaseInTransaction(mock.Anything, mock.Anything).
 		RunAndReturn(runTxForManager(mockDatabase)).
 		Once()
 	mockDatabase.EXPECT().
-		GetArtifact(mock.Anything, entry.ID).
+		GetArtifactWithHead(mock.Anything, entry.ID).
 		Return(entry, nil).
 		Once()
 }
@@ -138,7 +135,9 @@ func expectStagedPromotion(mocks unitTestManagerMocks, staged *stagedText) {
 	mocks.s3.EXPECT().
 		GetObjectStat(mock.Anything, unitTestBucket, stagingKeyArg()).
 		RunAndReturn(func(context.Context, string, string) (goutils.S3ObjectStat, error) {
-			return goutils.S3ObjectStat{Size: int64(len(staged.content))}, nil
+			return goutils.S3ObjectStat{
+				Size: int64(len(staged.content)), CheckSum: unitTestStagedChecksum,
+			}, nil
 		}).
 		Once()
 	mocks.s3.EXPECT().
@@ -173,38 +172,55 @@ func expectNameFree(
 		RunAndReturn(runTxForManager(mockDatabase)).
 		Once()
 	mockDatabase.EXPECT().
-		GetArtifactByName(mock.Anything, workspace.ID, name).
-		Return(models.Artifact{}, artifactNameFreeError(workspace.ID, name)).
+		GetArtifactByNameWithHead(mock.Anything, workspace.ID, name).
+		Return(models.ArtifactWithHead{}, artifactNameFreeError(workspace.ID, name)).
 		Once()
 }
 
-// expectStagedRegister arrange for the registration of a staged text blob: the staging object
-// is promoted, then the insert reports defineErr. A successful insert returns created and
-// deletes the staging object. The insert's parameters are captured.
+// registeredText what the registration of a staged text blob recorded
+type registeredText struct {
+	// artifact the parameters the new artifact was defined with
+	artifact *db.NewArtifactParameter
+	// storage the parameters the promoted copy was recorded as a storage object with
+	storage *db.NewStorageObjectParameter
+	// object the storage object the promoted copy was recorded as
+	object *models.StorageObject
+}
+
+// expectStagedRegister arrange for the registration of a staged text blob: the checksum lookup
+// misses, the staging object is promoted and recorded as a storage object, then the insert
+// reports defineErr. A successful
+// insert reads the artifact back as created and deletes the staging object.
 func expectStagedRegister(
 	mocks unitTestManagerMocks,
 	mockDatabase *mockdb.Database,
 	staged *stagedText,
 	defineErr error,
-	created models.Artifact,
-) *db.NewArtifactParameter {
-	recorded := &db.NewArtifactParameter{}
+	created models.ArtifactWithHead,
+) registeredText {
+	recorded := registeredText{artifact: &db.NewArtifactParameter{}}
 
+	expectContentNotStored(mocks, mockDatabase)
 	expectStagedPromotion(mocks, staged)
 
 	mocks.persistence.EXPECT().
 		UseDatabaseInTransaction(mock.Anything, mock.Anything).
 		RunAndReturn(runTxForManager(mockDatabase)).
 		Once()
+	recorded.storage, recorded.object = expectStorageObjectRecorded(mockDatabase)
 	mockDatabase.EXPECT().
 		DefineNewArtifact(mock.Anything, mock.Anything).
 		Run(func(_ context.Context, params db.NewArtifactParameter) {
-			*recorded = params
+			*recorded.artifact = params
 		}).
-		Return(created, defineErr).
+		Return(created.Artifact, defineErr).
 		Once()
 
 	if defineErr == nil {
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, created.ID).
+			Return(created, nil).
+			Once()
 		mocks.s3.EXPECT().
 			DeleteObject(mock.Anything, unitTestBucket, stagingKeyArg()).
 			Return(nil).
@@ -216,34 +232,47 @@ func expectStagedRegister(
 
 // committedEdit what the guarded commit of a staged edit was called with
 type committedEdit struct {
+	// object the storage object the promoted copy was recorded as
+	object *models.StorageObject
+	// objectID the storage object the HEAD was moved to
+	objectID string
+	// expectedRevision the revision the HEAD move was guarded on
 	expectedRevision *int64
 }
 
-// expectStagedCommit arrange for the commit of a staged edit: the staging object is promoted,
-// then the entry update reports commitErr. A successful commit reads the entry back as updated
-// and deletes the staging object.
+// expectStagedCommit arrange for the commit of a staged edit: no version of the artifact holds
+// the edited content, the checksum lookup misses, the staging object is promoted and recorded as
+// a storage object, then the HEAD move reports commitErr. A successful commit reads the artifact
+// back as updated and deletes the staging object.
 func expectStagedCommit(
 	mocks unitTestManagerMocks,
 	mockDatabase *mockdb.Database,
 	staged *stagedText,
 	commitErr error,
-	updated models.Artifact,
+	updated models.ArtifactWithHead,
 ) *committedEdit {
 	commit := &committedEdit{}
-
-	expectStagedPromotion(mocks, staged)
 
 	mocks.persistence.EXPECT().
 		UseDatabaseInTransaction(mock.Anything, mock.Anything).
 		RunAndReturn(runTxForManager(mockDatabase)).
 		Once()
 	mockDatabase.EXPECT().
-		UpdateArtifactObject(
-			mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		).
-		Run(func(
-			_ context.Context, _ string, _ string, _ string, _ int64, expectedRevision *int64,
-		) {
+		ListArtifactVersionsWithObject(mock.Anything, mock.Anything).
+		Return([]models.ArtifactVersionWithObject{}, nil).
+		Once()
+	expectContentNotStored(mocks, mockDatabase)
+	expectStagedPromotion(mocks, staged)
+
+	mocks.persistence.EXPECT().
+		UseDatabaseInTransaction(mock.Anything, mock.Anything).
+		RunAndReturn(runTxForManager(mockDatabase)).
+		Once()
+	_, commit.object = expectStorageObjectRecorded(mockDatabase)
+	mockDatabase.EXPECT().
+		UpdateArtifactObject(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, _ string, objectID string, expectedRevision *int64) {
+			commit.objectID = objectID
 			commit.expectedRevision = expectedRevision
 		}).
 		Return(commitErr).
@@ -251,7 +280,7 @@ func expectStagedCommit(
 
 	if commitErr == nil {
 		mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, updated.ID).
+			GetArtifactWithHead(mock.Anything, updated.ID).
 			Return(updated, nil).
 			Once()
 		mocks.s3.EXPECT().
@@ -374,15 +403,19 @@ func TestManagerCreateTextArtifact(t *testing.T) {
 		// the text is staged exactly as given, line endings included
 		assert.Equal(content, staged.content)
 
-		// the entry describes what was staged, measured and sniffed server side
-		assert.Equal(workspace.ID, recorded.WorkspaceID)
-		assert.Equal(name, recorded.Name)
-		assert.Equal(&description, recorded.Description)
-		assert.Equal(int64(len(content)), recorded.Size)
-		assert.Equal(unitTestTextMIMEType, recorded.MIMEType)
-		assert.True(
-			strings.HasPrefix(recorded.ObjectKey, fmt.Sprintf("%s/%s/", unitTestStorePrefix, workspace.ID)),
-			"object key %s is outside the workspace store prefix", recorded.ObjectKey,
+		// the new artifact's first version points at the storage object just recorded
+		assert.Equal(workspace.ID, recorded.artifact.WorkspaceID)
+		assert.Equal(name, recorded.artifact.Name)
+		assert.Equal(&description, recorded.artifact.Description)
+		assert.Equal(recorded.object.ID, recorded.artifact.ObjectID)
+
+		// the storage object describes what was staged, measured and sniffed server side
+		assert.Equal(int64(len(content)), recorded.storage.Size)
+		assert.Equal(unitTestTextMIMEType, recorded.storage.MIMEType)
+		assert.Equal(unitTestStagedChecksum, recorded.storage.Checksum)
+		assert.Equal(
+			unitTestStorePrefix, path.Dir(recorded.storage.ObjectKey),
+			"object key %s must sit directly under the store prefix", recorded.storage.ObjectKey,
 		)
 	})
 
@@ -397,7 +430,7 @@ func TestManagerCreateTextArtifact(t *testing.T) {
 			RunAndReturn(runTxForManager(mockDatabase)).
 			Once()
 		mockDatabase.EXPECT().
-			GetArtifactByName(mock.Anything, workspace.ID, name).
+			GetArtifactByNameWithHead(mock.Anything, workspace.ID, name).
 			Return(sampleArtifact(workspace, name), nil).
 			Once()
 
@@ -419,8 +452,8 @@ func TestManagerCreateTextArtifact(t *testing.T) {
 			RunAndReturn(runTxForManager(mockDatabase)).
 			Once()
 		mockDatabase.EXPECT().
-			GetArtifactByName(mock.Anything, workspace.ID, name).
-			Return(models.Artifact{}, dbErr).
+			GetArtifactByNameWithHead(mock.Anything, workspace.ID, name).
+			Return(models.ArtifactWithHead{}, dbErr).
 			Once()
 
 		_, err := manager.CreateTextArtifact(
@@ -452,7 +485,7 @@ func TestManagerCreateTextArtifact(t *testing.T) {
 		dbErr := fmt.Errorf("unique constraint failed")
 		expectNameFree(mocks, mockDatabase, workspace, name)
 		staged := expectTextStaged(mocks, unitTestTextMIMEType)
-		expectStagedRegister(mocks, mockDatabase, staged, dbErr, models.Artifact{})
+		expectStagedRegister(mocks, mockDatabase, staged, dbErr, models.ArtifactWithHead{})
 
 		_, err := manager.CreateTextArtifact(
 			context.Background(), workspace, "hello\n", name, nil, nil,
@@ -479,7 +512,7 @@ func TestManagerStageUpdatedArtifactText(t *testing.T) {
 		content := "server:\r\n  port: 8080\r\n"
 		entry := sampleTextArtifact(workspace, content, 4)
 		expectEntryRead(mocks, mockDatabase, entry)
-		expectObjectContent(mocks, entry.ObjectKey, content)
+		expectObjectContent(mocks, entry.HeadObject.ObjectKey, content)
 		staged := expectTextStaged(mocks, unitTestTextMIMEType)
 
 		// an edit written in LF matches CRLF content
@@ -514,23 +547,27 @@ func TestManagerStageUpdatedArtifactText(t *testing.T) {
 	// Each of these is refused from the entry alone, so none may fetch the content.
 	refusedOnEntry := []struct {
 		name   string
-		mutate func(*models.Artifact)
+		mutate func(*models.ArtifactWithHead)
 		check  func(*assert.Assertions, error)
 	}{
 		{
-			name:   "a quarantined artifact",
-			mutate: func(entry *models.Artifact) { entry.State = models.ArtifactStateMissingObject },
+			name:   "an artifact whose HEAD lost its content",
+			mutate: func(entry *models.ArtifactWithHead) { *entry = withLostContent(*entry) },
 			check:  assertManagerErrorOfKind[goutils.ConsistencyError],
 		},
 		{
-			name:   "a non-text MIME type",
-			mutate: func(entry *models.Artifact) { entry.MIMEType = "application/pdf" },
-			check:  assertManagerErrorOfKind[goutils.BadInputError],
+			name: "a non-text MIME type",
+			mutate: func(entry *models.ArtifactWithHead) {
+				entry.HeadObject.MIMEType = "application/pdf"
+			},
+			check: assertManagerErrorOfKind[goutils.BadInputError],
 		},
 		{
-			name:   "an artifact over the text size cap",
-			mutate: func(entry *models.Artifact) { entry.Size = unitTestMaxTextSize + 1 },
-			check:  assertManagerErrorOfKind[goutils.BadInputError],
+			name: "an artifact over the text size cap",
+			mutate: func(entry *models.ArtifactWithHead) {
+				entry.HeadObject.Size = unitTestMaxTextSize + 1
+			},
+			check: assertManagerErrorOfKind[goutils.BadInputError],
 		},
 	}
 	for _, testCase := range refusedOnEntry {
@@ -556,7 +593,7 @@ func TestManagerStageUpdatedArtifactText(t *testing.T) {
 		content := "port: 8080 \x1b[0m\n"
 		entry := sampleTextArtifact(workspace, content, 1)
 		expectEntryRead(mocks, mockDatabase, entry)
-		expectObjectContent(mocks, entry.ObjectKey, content)
+		expectObjectContent(mocks, entry.HeadObject.ObjectKey, content)
 
 		_, _, err := manager.StageUpdatedArtifactText(
 			context.Background(), entry.ID, edits, nil, nil,
@@ -572,7 +609,7 @@ func TestManagerStageUpdatedArtifactText(t *testing.T) {
 		content := "port: 8080\n"
 		entry := sampleTextArtifact(workspace, content, 1)
 		expectEntryRead(mocks, mockDatabase, entry)
-		expectObjectContent(mocks, entry.ObjectKey, content)
+		expectObjectContent(mocks, entry.HeadObject.ObjectKey, content)
 
 		_, _, err := manager.StageUpdatedArtifactText(
 			context.Background(),
@@ -593,7 +630,7 @@ func TestManagerStageUpdatedArtifactText(t *testing.T) {
 		moved := atNewRevision(entry, "port: 7070\n")
 		expectEntryRead(mocks, mockDatabase, entry)
 		mocks.s3.EXPECT().
-			GetObject(mock.Anything, unitTestBucket, entry.ObjectKey).
+			GetObject(mock.Anything, unitTestBucket, entry.HeadObject.ObjectKey).
 			Return(goutils.S3ObjectStat{}, nil, fmt.Errorf("object reaped")).
 			Once()
 		// the failed fetch is checked against the entry, which has since moved on
@@ -614,7 +651,7 @@ func TestManagerStageUpdatedArtifactText(t *testing.T) {
 		storeErr := fmt.Errorf("object store unreachable")
 		expectEntryRead(mocks, mockDatabase, entry)
 		mocks.s3.EXPECT().
-			GetObject(mock.Anything, unitTestBucket, entry.ObjectKey).
+			GetObject(mock.Anything, unitTestBucket, entry.HeadObject.ObjectKey).
 			Return(goutils.S3ObjectStat{}, nil, storeErr).
 			Once()
 		expectEntryRead(mocks, mockDatabase, entry)
@@ -625,6 +662,25 @@ func TestManagerStageUpdatedArtifactText(t *testing.T) {
 		assertManagerError(assert, err, storeErr)
 		var conflict models.ArtifactRevisionConflictError
 		assert.False(errors.As(err, &conflict), "an unmoved entry is not a conflict")
+	})
+
+	t.Run("reports a conflict when the HEAD content is lost mid-read", func(t *testing.T) {
+		manager, mocks := newUnitTestManager(t)
+		mockDatabase := mockdb.NewDatabase(t)
+
+		entry := sampleTextArtifact(workspace, "port: 8080\n", 1)
+		expectEntryRead(mocks, mockDatabase, entry)
+		mocks.s3.EXPECT().
+			GetObject(mock.Anything, unitTestBucket, entry.HeadObject.ObjectKey).
+			Return(goutils.S3ObjectStat{}, nil, fmt.Errorf("object gone")).
+			Once()
+		// the failed fetch is checked against the entry, whose HEAD has since lost its content
+		expectEntryRead(mocks, mockDatabase, withLostContent(entry))
+
+		_, _, err := manager.StageUpdatedArtifactText(
+			context.Background(), entry.ID, edits, nil, nil,
+		)
+		assertRevisionConflict(assert.New(t), err)
 	})
 }
 
@@ -648,7 +704,7 @@ func TestManagerEditTextArtifact(t *testing.T) {
 		updated := atNewRevision(entry, "a: 9\nb: 2\n")
 
 		expectEntryRead(mocks, mockDatabase, entry)
-		expectObjectContent(mocks, entry.ObjectKey, content)
+		expectObjectContent(mocks, entry.HeadObject.ObjectKey, content)
 		staged := expectTextStaged(mocks, unitTestTextMIMEType)
 		commit := expectStagedCommit(mocks, mockDatabase, staged, nil, updated)
 
@@ -656,8 +712,54 @@ func TestManagerEditTextArtifact(t *testing.T) {
 		assert.Nil(err)
 		assert.Equal(updated, result)
 		assert.Equal("a: 9\nb: 2\n", staged.content)
+		// HEAD moves to the storage object the edited text was recorded as
+		assert.Equal(commit.object.ID, commit.objectID)
 		if assert.NotNil(commit.expectedRevision) {
 			assert.Equal(entry.Revision, *commit.expectedRevision)
+		}
+	})
+
+	// An edit back to text an older version holds makes no new version: HEAD moves to that
+	// version, still guarded on the revision the edit was applied to.
+	t.Run("moves HEAD to the older version holding the edited text", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+		mockDatabase := mockdb.NewDatabase(t)
+
+		content := "a: 1\nb: 2\n"
+		entry := sampleTextArtifact(workspace, content, 3)
+		older := sampleVersion(entry)
+		updated := withHeadAt(entry, older)
+
+		expectEntryRead(mocks, mockDatabase, entry)
+		expectObjectContent(mocks, entry.HeadObject.ObjectKey, content)
+		staged := expectTextStaged(mocks, unitTestTextMIMEType)
+
+		// Only the stat of the staged text: no GetObject, sniff, CopyObject or storage object
+		// is arranged, so any of them fails the case.
+		mocks.s3.EXPECT().
+			GetObjectStat(mock.Anything, unitTestBucket, stagingKeyArg()).
+			RunAndReturn(func(context.Context, string, string) (goutils.S3ObjectStat, error) {
+				return goutils.S3ObjectStat{
+					Size: int64(len(staged.content)), CheckSum: unitTestStagedChecksum,
+				}, nil
+			}).
+			Once()
+		expectStoredVersionLookup(
+			mocks, mockDatabase, entry.ID, []models.ArtifactVersionWithObject{older},
+		)
+		moved := expectHeadMovedToVersion(mockDatabase, updated, nil)
+		mocks.s3.EXPECT().
+			DeleteObject(mock.Anything, unitTestBucket, stagingKeyArg()).
+			Return(nil).
+			Once()
+
+		result, err := manager.EditTextArtifact(context.Background(), entry.ID, edits, nil)
+		assert.Nil(err)
+		assert.Equal(updated, result)
+		assert.Equal(older.ID, moved.versionID)
+		if assert.NotNil(moved.expectedRevision) {
+			assert.Equal(entry.Revision, *moved.expectedRevision)
 		}
 	})
 
@@ -670,17 +772,17 @@ func TestManagerEditTextArtifact(t *testing.T) {
 		// changing a different line - before the guarded commit lands.
 		first := sampleTextArtifact(workspace, "a: 1\nb: 2\n", 1)
 		expectEntryRead(mocks, mockDatabase, first)
-		expectObjectContent(mocks, first.ObjectKey, "a: 1\nb: 2\n")
+		expectObjectContent(mocks, first.HeadObject.ObjectKey, "a: 1\nb: 2\n")
 		firstStaged := expectTextStaged(mocks, unitTestTextMIMEType)
 		firstCommit := expectStagedCommit(
-			mocks, mockDatabase, firstStaged, revisionConflict(first.ID), models.Artifact{},
+			mocks, mockDatabase, firstStaged, revisionConflict(first.ID), models.ArtifactWithHead{},
 		)
 
 		// Attempt 2 re-reads, re-applies the edit to revision 2, and commits.
 		second := atNewRevision(first, "a: 1\nb: 3\n")
 		updated := atNewRevision(second, "a: 9\nb: 3\n")
 		expectEntryRead(mocks, mockDatabase, second)
-		expectObjectContent(mocks, second.ObjectKey, "a: 1\nb: 3\n")
+		expectObjectContent(mocks, second.HeadObject.ObjectKey, "a: 1\nb: 3\n")
 		secondStaged := expectTextStaged(mocks, unitTestTextMIMEType)
 		secondCommit := expectStagedCommit(mocks, mockDatabase, secondStaged, nil, updated)
 
@@ -706,9 +808,11 @@ func TestManagerEditTextArtifact(t *testing.T) {
 		entry := sampleTextArtifact(workspace, "a: 1\n", 1)
 		for attempt := 0; attempt < unitTestTextMaxAttempts; attempt++ {
 			expectEntryRead(mocks, mockDatabase, entry)
-			expectObjectContent(mocks, entry.ObjectKey, "a: 1\n")
+			expectObjectContent(mocks, entry.HeadObject.ObjectKey, "a: 1\n")
 			staged := expectTextStaged(mocks, unitTestTextMIMEType)
-			expectStagedCommit(mocks, mockDatabase, staged, revisionConflict(entry.ID), models.Artifact{})
+			expectStagedCommit(
+				mocks, mockDatabase, staged, revisionConflict(entry.ID), models.ArtifactWithHead{},
+			)
 		}
 
 		_, err := manager.EditTextArtifact(context.Background(), entry.ID, edits, nil)
@@ -722,9 +826,11 @@ func TestManagerEditTextArtifact(t *testing.T) {
 
 		entry := sampleTextArtifact(workspace, "a: 1\n", 3)
 		expectEntryRead(mocks, mockDatabase, entry)
-		expectObjectContent(mocks, entry.ObjectKey, "a: 1\n")
+		expectObjectContent(mocks, entry.HeadObject.ObjectKey, "a: 1\n")
 		staged := expectTextStaged(mocks, unitTestTextMIMEType)
-		expectStagedCommit(mocks, mockDatabase, staged, revisionConflict(entry.ID), models.Artifact{})
+		expectStagedCommit(
+			mocks, mockDatabase, staged, revisionConflict(entry.ID), models.ArtifactWithHead{},
+		)
 
 		baseRevision := entry.Revision
 		_, err := manager.EditTextArtifact(context.Background(), entry.ID, edits, &baseRevision)
@@ -737,7 +843,7 @@ func TestManagerEditTextArtifact(t *testing.T) {
 
 		entry := sampleTextArtifact(workspace, "b: 2\n", 1)
 		expectEntryRead(mocks, mockDatabase, entry)
-		expectObjectContent(mocks, entry.ObjectKey, "b: 2\n")
+		expectObjectContent(mocks, entry.HeadObject.ObjectKey, "b: 2\n")
 
 		_, err := manager.EditTextArtifact(context.Background(), entry.ID, edits, nil)
 		assertManagerErrorOfKind[goutils.BadInputError](assert.New(t), err)
@@ -760,7 +866,7 @@ func TestManagerReadTextArtifactContent(t *testing.T) {
 
 		content := "one\ntwo\nthree\n"
 		entry := sampleTextArtifact(workspace, content, 2)
-		expectObjectContent(mocks, entry.ObjectKey, content)
+		expectObjectContent(mocks, entry.HeadObject.ObjectKey, content)
 
 		read, err := manager.ReadTextArtifactContent(context.Background(), entry, 2, limit(1))
 		assert.Nil(err)
@@ -779,7 +885,7 @@ func TestManagerReadTextArtifactContent(t *testing.T) {
 
 		content := "one\r\ntwo\r\n"
 		entry := sampleTextArtifact(workspace, content, 1)
-		expectObjectContent(mocks, entry.ObjectKey, content)
+		expectObjectContent(mocks, entry.HeadObject.ObjectKey, content)
 
 		read, err := manager.ReadTextArtifactContent(context.Background(), entry, 1, nil)
 		assert.Nil(err)
@@ -803,16 +909,15 @@ func TestManagerReadTextArtifactContent(t *testing.T) {
 		manager, _ := newUnitTestManager(t)
 
 		entry := sampleTextArtifact(workspace, "one\n", 1)
-		entry.MIMEType = "image/png"
+		entry.HeadObject.MIMEType = "image/png"
 		_, err := manager.ReadTextArtifactContent(context.Background(), entry, 1, nil)
 		assertManagerErrorOfKind[goutils.BadInputError](assert.New(t), err)
 	})
 
-	t.Run("refuses a quarantined artifact before fetching it", func(t *testing.T) {
+	t.Run("refuses an artifact whose HEAD lost its content before fetching it", func(t *testing.T) {
 		manager, _ := newUnitTestManager(t)
 
-		entry := sampleTextArtifact(workspace, "one\n", 1)
-		entry.State = models.ArtifactStateMissingObject
+		entry := withLostContent(sampleTextArtifact(workspace, "one\n", 1))
 		_, err := manager.ReadTextArtifactContent(context.Background(), entry, 1, nil)
 		assertManagerErrorOfKind[goutils.ConsistencyError](assert.New(t), err)
 	})
@@ -826,13 +931,13 @@ func TestManagerReadTextArtifactContent(t *testing.T) {
 		moved := atNewRevision(entry, "one\ntwo\n")
 
 		mocks.s3.EXPECT().
-			GetObject(mock.Anything, unitTestBucket, entry.ObjectKey).
+			GetObject(mock.Anything, unitTestBucket, entry.HeadObject.ObjectKey).
 			Return(goutils.S3ObjectStat{}, nil, fmt.Errorf("object reaped")).
 			Once()
 		// once to find the entry has moved on, once more to start over from it
 		expectEntryRead(mocks, mockDatabase, moved)
 		expectEntryRead(mocks, mockDatabase, moved)
-		expectObjectContent(mocks, moved.ObjectKey, "one\ntwo\n")
+		expectObjectContent(mocks, moved.HeadObject.ObjectKey, "one\ntwo\n")
 
 		read, err := manager.ReadTextArtifactContent(context.Background(), entry, 1, nil)
 		assert.Nil(err)

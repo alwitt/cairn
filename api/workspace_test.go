@@ -63,6 +63,18 @@ func jsonBody(assert *assert.Assertions, payload interface{}) io.Reader {
 	return bytes.NewReader(serialized)
 }
 
+// badRequestBodies the request bodies no JSON endpoint accepts, built fresh for each request:
+// no body at all, an empty body, and text that is not JSON. A real server always hands a
+// handler a body, so the empty body is what a client that sends nothing produces. The missing
+// body reaches the handler's own nil check.
+func badRequestBodies() map[string]io.Reader {
+	return map[string]io.Reader{
+		"no body":    nil,
+		"empty body": http.NoBody,
+		"not JSON":   bytes.NewReader([]byte("{not-json")),
+	}
+}
+
 // serveOneRequest run a request against a router carrying only the endpoint under test, wrapped
 // in the same logging middleware the server installs.
 func serveOneRequest(
@@ -982,4 +994,57 @@ func TestWorkspaceAPITeardownWorkspaceVolume(t *testing.T) {
 
 		assert.Equal(http.StatusNotFound, respRecorder.Code)
 	})
+}
+
+// TestWorkspaceAPIRejectsBadBody validates that every workspace endpoint reading a JSON body
+// answers a missing, empty or broken one with a bad request. The manager mock has no calls set
+// up, so the case also checks that nothing past the body check is reached.
+func TestWorkspaceAPIRejectsBadBody(t *testing.T) {
+	log.SetLevel(log.DebugLevel)
+
+	workspaceID := uuid.NewString()
+
+	for name, endpoint := range map[string]struct {
+		method  string
+		pattern string
+		path    string
+		handler func(api.WorkspaceAPIHandler, http.ResponseWriter, *http.Request)
+	}{
+		"define new workspace": {
+			method:  "POST",
+			pattern: routeWorkspaces,
+			path:    routeWorkspaces,
+			handler: api.WorkspaceAPIHandler.DefineNewWorkspace,
+		},
+		"update workspace description": {
+			method:  "PUT",
+			pattern: routeWorkspaceDesc,
+			path:    fmt.Sprintf("/v1/workspaces/%s/description", workspaceID),
+			handler: api.WorkspaceAPIHandler.UpdateWorkspaceDescription,
+		},
+		"update workspace volume metadata": {
+			method:  "PUT",
+			pattern: routeWorkspaceVolumeMet,
+			path:    fmt.Sprintf("/v1/workspaces/%s/volume-metadata", workspaceID),
+			handler: api.WorkspaceAPIHandler.UpdateWorkspaceVolumeMeta,
+		},
+	} {
+		for bodyName, body := range badRequestBodies() {
+			t.Run(name+" with "+bodyName, func(t *testing.T) {
+				assert := assert.New(t)
+				uut, _ := buildWorkspaceAPIHandler(assert, t)
+
+				req, err := http.NewRequest(endpoint.method, endpoint.path, body)
+				assert.Nil(err)
+
+				respRecorder := serveOneRequest(
+					uut, endpoint.pattern, func(w http.ResponseWriter, r *http.Request) {
+						endpoint.handler(uut, w, r)
+					}, req,
+				)
+
+				assert.Equal(http.StatusBadRequest, respRecorder.Code)
+			})
+		}
+	}
 }

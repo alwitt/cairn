@@ -78,7 +78,7 @@ func artifactNotFoundError(workspace models.Workspace, name string) error {
 func expectNameIsFree(mocks unitTestOperatorMocks, workspace models.Workspace, name string) {
 	mocks.manager.EXPECT().
 		GetArtifactByName(mock.Anything, workspace, name, mock.Anything).
-		Return(models.Artifact{}, artifactNotFoundError(workspace, name)).
+		Return(models.ArtifactWithHead{}, artifactNotFoundError(workspace, name)).
 		Once()
 }
 
@@ -372,7 +372,7 @@ func TestOperatorUploadArtifact(t *testing.T) {
 
 		mocks.manager.EXPECT().
 			GetArtifactByName(mock.Anything, workspace, "unit-test-artifact", mock.Anything).
-			Return(models.Artifact{}, lookupErr).
+			Return(models.ArtifactWithHead{}, lookupErr).
 			Once()
 
 		_, err := operator.UploadArtifact(
@@ -523,7 +523,7 @@ func TestOperatorUploadArtifact(t *testing.T) {
 				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
 				mock.Anything,
 			).
-			Return(models.Artifact{}, registerErr).
+			Return(models.ArtifactWithHead{}, registerErr).
 			Once()
 
 		_, err := operator.UploadArtifact(
@@ -553,8 +553,8 @@ func TestOperatorUpdateArtifact(t *testing.T) {
 		workspace := sampleWorkspace("unit-test-workspace")
 		entry := sampleArtifact(workspace, "unit-test-artifact")
 		bundle := stagingBundle(workspace)
-		updated := entry
-		updated.Size = unitTestSourceSize
+		updated := withNewContent(entry)
+		updated.HeadObject.Size = unitTestSourceSize
 
 		launches := expectSidecarSequence(
 			t, mocks,
@@ -601,20 +601,18 @@ func TestOperatorUpdateArtifact(t *testing.T) {
 		mocks.manager.AssertNotCalled(t, "UpdateArtifactContent")
 	})
 
-	// Case 3: the repair path. An artifact quarantined as MISSING_OBJECT has no servable
-	// object, which is precisely why re-uploading its content must be allowed - this is the
-	// one write that fixes it.
-	t.Run("accepts a MISSING_OBJECT artifact", func(t *testing.T) {
+	// Case 3: the repair path. An artifact whose HEAD lost its content has nothing servable,
+	// which is precisely why uploading new content must be allowed - this is the one write
+	// that fixes it.
+	t.Run("accepts an artifact whose HEAD lost its content", func(t *testing.T) {
 		assert := assert.New(t)
 
 		operator, mocks := newUnitTestOperator(t)
 		workspace := sampleWorkspace("unit-test-workspace")
-		entry := sampleArtifact(workspace, "unit-test-artifact")
-		entry.State = models.ArtifactStateMissingObject
+		entry := withLostContent(sampleArtifact(workspace, "unit-test-artifact"))
 		bundle := stagingBundle(workspace)
 
-		repaired := entry
-		repaired.State = models.ArtifactStateRecorded
+		repaired := withNewContent(entry)
 
 		expectSidecarSequence(
 			t, mocks,
@@ -632,7 +630,7 @@ func TestOperatorUpdateArtifact(t *testing.T) {
 		result, err := operator.UpdateArtifact(utCtx, workspace, entry, source, nil)
 
 		assert.Nil(err)
-		assert.Equal(models.ArtifactStateRecorded, result.State)
+		assert.Equal(models.HeadObjectStatePresent, result.HeadObjectState())
 	})
 
 	t.Run("rejects an invalid source before minting anything", func(t *testing.T) {
@@ -672,7 +670,7 @@ func TestOperatorUpdateArtifact(t *testing.T) {
 			UpdateArtifactContent(
 				mock.Anything, mock.Anything, mock.Anything, mock.Anything,
 			).
-			Return(models.Artifact{}, updateErr).
+			Return(models.ArtifactWithHead{}, updateErr).
 			Once()
 
 		_, err := operator.UpdateArtifact(utCtx, workspace, entry, source, nil)

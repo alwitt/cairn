@@ -59,14 +59,14 @@ The parent workspace and the artifact are taken as already resolved by the calle
 
 	@param ctx context.Context - execution context
 	@param workspace models.Workspace - workspace this is for
-	@param artifact models.Artifact - the artifact to download
+	@param artifact models.ArtifactWithHead - the artifact to download
 	@param targetPath string - where to write the artifact within the workspace volume. Must
 	    be absolute, and within the volume mount.
 */
 func (o *dockerOperatorImpl) DownloadArtifact(
 	ctx context.Context,
 	workspace models.Workspace,
-	artifact models.Artifact,
+	artifact models.ArtifactWithHead,
 	targetPath string,
 ) error {
 	logTags := o.GetLogTagsForContext(ctx)
@@ -97,7 +97,7 @@ func (o *dockerOperatorImpl) DownloadArtifact(
 	}
 
 	// Minted with `Content-Disposition: attachment` forced, and refused outright for an
-	// artifact whose backing object is gone - both already handled by the manager, so neither
+	// artifact whose HEAD lost its content - both already handled by the manager, so neither
 	// is re-implemented here (see DESIGN §6.5, §7.1).
 	getURL, err := o.manager.GenerateGetURLForArtifact(
 		ctx, artifact, o.sidecarConfig.SidecarTimeout()+getURLTTLMargin,

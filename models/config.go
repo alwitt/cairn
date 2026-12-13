@@ -74,7 +74,7 @@ type MCPAPIConfig struct {
 	// It keys off the server's own connection address rather than its listen address, so a
 	// same host reverse proxy dialing `127.0.0.1` trips it even when this service listens on
 	// `0.0.0.0`. Such a deployment either reaches the service over a non-loopback address or
-	// turns the guard off, having already placed ingress with the proxy (see DESIGN §2.4).
+	// turns the guard off, having already placed ingress with the proxy (see DESIGN §2.6).
 	EnableDNSRebindGuard bool `mapstructure:"enableDNSRebindGuard" json:"enableDNSRebindGuard"`
 }
 
@@ -250,7 +250,8 @@ type ArtifactKeyConfig struct {
 	BasePrefix *string `mapstructure:"base,omitempty" json:"base,omitempty" validate:"-"`
 	// StagingPrefix prefix to append to a workspace's staging object keys
 	StagingPrefix string `mapstructure:"staging" json:"staging" validate:"required"`
-	// StorePrefix prefix to append to a workspace's storage object keys
+	// StorePrefix prefix for the storage object keys. These keys carry no workspace ID, because a
+	// storage object can be shared by artifacts in different workspaces.
 	StorePrefix string `mapstructure:"store" json:"store" validate:"required"`
 }
 
@@ -277,26 +278,14 @@ func (c ArtifactKeyConfig) WorkspaceStagingKeyPrefix(workspaceID string) string 
 	return filepath.Join(pieces...)
 }
 
-// StoreKeyPrefix helper function to construct the artifact storage object key prefix
-// common to all workspaces
+// StoreKeyPrefix helper function to construct the artifact storage object key prefix. Every
+// storage object key sits directly under it.
 func (c ArtifactKeyConfig) StoreKeyPrefix() string {
 	pieces := []string{}
 	if c.BasePrefix != nil {
 		pieces = append(pieces, *c.BasePrefix)
 	}
 	pieces = append(pieces, c.StorePrefix)
-	return filepath.Join(pieces...)
-}
-
-// WorkspaceStoreKeyPrefix helper function to construct the artifact storage object key prefix
-// for a particular workspace
-func (c ArtifactKeyConfig) WorkspaceStoreKeyPrefix(workspaceID string) string {
-	pieces := []string{}
-	if c.BasePrefix != nil {
-		pieces = append(pieces, *c.BasePrefix)
-	}
-	pieces = append(pieces, c.StorePrefix)
-	pieces = append(pieces, workspaceID)
 	return filepath.Join(pieces...)
 }
 
@@ -499,6 +488,13 @@ type MaintenanceConfig struct {
 	// the object store
 	OrphanedObjectAgeOutSec int `mapstructure:"objAgeOutSec" json:"objAgeOutSec" validate:"required,gt=0"`
 
+	// UnreferencedStorageObjectAgeOutSec number of seconds after which a storage object no
+	// artifact version uses is deleted, its entry and then its bytes.
+	//
+	// The age counts from when the storage object was written, not from when its last version
+	// went: an entry never changes after it is written, so there is no later time to count from.
+	UnreferencedStorageObjectAgeOutSec int `mapstructure:"unreferencedObjAgeOutSec" json:"unreferencedObjAgeOutSec" validate:"required,gt=0"`
+
 	// TerminalTaskAgeOutSec number of seconds a finished maintenance task is kept before it is
 	// deleted from the Task Engine's database.
 	//
@@ -517,6 +513,11 @@ func (c MaintenanceConfig) MaintenanceSweepInt() time.Duration {
 // OrphanedObjectAgeOut convert OrphanedObjectAgeOutSec to time.Duration
 func (c MaintenanceConfig) OrphanedObjectAgeOut() time.Duration {
 	return time.Second * time.Duration(c.OrphanedObjectAgeOutSec)
+}
+
+// UnreferencedStorageObjectAgeOut convert UnreferencedStorageObjectAgeOutSec to time.Duration
+func (c MaintenanceConfig) UnreferencedStorageObjectAgeOut() time.Duration {
+	return time.Second * time.Duration(c.UnreferencedStorageObjectAgeOutSec)
 }
 
 // TerminalTaskAgeOut convert TerminalTaskAgeOutSec to time.Duration
@@ -659,7 +660,7 @@ func InstallDefaultServerConfigValues() {
 	// On, so that a deployment opts out of the SDK's own protection deliberately rather than by
 	// never naming the key. The one deployment that has to opt out - a same host reverse proxy
 	// dialing loopback - is also the one whose operator knows they placed ingress with the proxy
-	// (see MCPAPIConfig.EnableDNSRebindGuard and DESIGN §2.4).
+	// (see MCPAPIConfig.EnableDNSRebindGuard and DESIGN §2.6).
 	viper.SetDefault("api.apis.mcp.enableDNSRebindGuard", true)
 
 	// Default workspace config
@@ -722,6 +723,9 @@ func InstallDefaultServerConfigValues() {
 	// The grace window has to comfortably exceed the longest in-flight upload, or a sweep would
 	// flag the staging object of a transfer that is still running (DESIGN §8.2.1).
 	viper.SetDefault("maintenance.objAgeOutSec", 3600)
+	// A day. Content written today and dropped today, by a delete or a version limit, stays
+	// until tomorrow's sweeps.
+	viper.SetDefault("maintenance.unreferencedObjAgeOutSec", 86400)
 	// A day of maintenance history, which is long enough for an operator to look into yesterday's
 	// sweep and short enough that the Task Engine's table stays in the hundreds of rows at the
 	// cadence above.

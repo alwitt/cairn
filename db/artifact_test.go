@@ -10,6 +10,7 @@ import (
 	"github.com/alwitt/cairn/models"
 	"github.com/alwitt/goutils"
 	"github.com/apex/log"
+	"github.com/go-playground/validator/v10"
 	"github.com/google/uuid"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/assert"
@@ -35,11 +36,140 @@ func defineUnitTestWorkspace(
 	return workspace
 }
 
-// unitTestObjectKey build an object key of the shape the storage layer produces - workspace
-// scoped, with a random suffix rather than the artifact name (see DESIGN §2.2)
-func unitTestObjectKey(workspaceID string) string {
-	return fmt.Sprintf("%s/%s", workspaceID, ulid.Make().String())
+// defineUnitTestArtifactWith define an artifact with the given parameters, which must succeed
+func defineUnitTestArtifactWith(
+	ctx context.Context, t *testing.T, persistence db.Client, params db.NewArtifactParameter,
+) models.Artifact {
+	assert := assert.New(t)
+
+	var artifact models.Artifact
+	assert.Nil(persistence.UseDatabaseInTransaction(
+		ctx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			artifact, err = dbClient.DefineNewArtifact(ctx, params)
+			return err
+		},
+	))
+
+	return artifact
 }
+
+// readUnitTestArtifact fetch an artifact, which must exist
+func readUnitTestArtifact(
+	ctx context.Context, t *testing.T, persistence db.Client, artifactID string,
+) models.Artifact {
+	assert := assert.New(t)
+
+	var artifact models.Artifact
+	assert.Nil(persistence.UseDatabaseInTransaction(
+		ctx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			artifact, err = dbClient.GetArtifact(ctx, artifactID)
+			return err
+		},
+	))
+
+	return artifact
+}
+
+// readUnitTestArtifactWithHead fetch an artifact with its HEAD, returning the fetch error
+func readUnitTestArtifactWithHead(
+	ctx context.Context, persistence db.Client, artifactID string,
+) (models.ArtifactWithHead, error) {
+	var artifact models.ArtifactWithHead
+	err := persistence.UseDatabaseInTransaction(
+		ctx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			artifact, err = dbClient.GetArtifactWithHead(ctx, artifactID)
+			return err
+		},
+	)
+	return artifact, err
+}
+
+// readUnitTestArtifactByNameWithHead read an artifact by name with its HEAD, returning the read
+// error
+func readUnitTestArtifactByNameWithHead(
+	ctx context.Context, persistence db.Client, workspaceID, name string,
+) (models.ArtifactWithHead, error) {
+	var artifact models.ArtifactWithHead
+	err := persistence.UseDatabaseInTransaction(
+		ctx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			artifact, err = dbClient.GetArtifactByNameWithHead(ctx, workspaceID, name)
+			return err
+		},
+	)
+	return artifact, err
+}
+
+// updateUnitTestArtifactObject add a version of an artifact and move HEAD to it, returning the
+// update error
+func updateUnitTestArtifactObject(
+	ctx context.Context,
+	persistence db.Client,
+	artifactID string,
+	objectID string,
+	expectedRevision *int64,
+) error {
+	return persistence.UseDatabaseInTransaction(
+		ctx, func(ctx context.Context, dbClient db.Database) error {
+			return dbClient.UpdateArtifactObject(ctx, artifactID, objectID, expectedRevision)
+		},
+	)
+}
+
+// moveUnitTestArtifactHead move an artifact's HEAD, returning the move error
+func moveUnitTestArtifactHead(
+	ctx context.Context,
+	persistence db.Client,
+	artifactID string,
+	versionID string,
+	expectedRevision *int64,
+) error {
+	return persistence.UseDatabaseInTransaction(
+		ctx, func(ctx context.Context, dbClient db.Database) error {
+			return dbClient.MoveArtifactHead(ctx, artifactID, versionID, expectedRevision)
+		},
+	)
+}
+
+// unitTestVersionsOf list the version IDs of one artifact, oldest first
+func unitTestVersionsOf(
+	ctx context.Context, t *testing.T, persistence db.Client, artifactID string,
+) []string {
+	return listUnitTestArtifactVersionIDs(
+		ctx, t, persistence,
+		func(ctx context.Context, dbClient db.Database) ([]models.ArtifactVersion, error) {
+			return dbClient.ListVersionsOfArtifact(ctx, artifactID, db.ArtifactVersionQueryFilter{})
+		},
+	)
+}
+
+// parseUnitTestEvent parse an audit event's metadata into its typed structure
+func parseUnitTestEvent[T any](
+	t *testing.T, validate *validator.Validate, event models.SystemEventAudit,
+) T {
+	parsed, err := event.ParseMetadata(validate)
+	assert.Nil(t, err)
+	meta, ok := parsed.(T)
+	assert.True(t, ok, "expected %T, got %T", *new(T), parsed)
+	return meta
+}
+
+// assertUnitTestErrorType check that an error is, or wraps, an error of type T
+func assertUnitTestErrorType[T error](t *testing.T, err error, reason string) {
+	var target T
+	assert.True(
+		t, errors.As(err, &target), "%s: expected %T, got %T (%v)", reason, target, err, err,
+	)
+}
+
+// int64Ptr make a pointer to an int64 value
+func int64Ptr(v int64) *int64 { return &v }
+
+// intPtrOf make a pointer to an int value
+func intPtrOf(v int) *int { return &v }
 
 func TestArtifactDefineNewArtifact(t *testing.T) {
 	assert := assert.New(t)
@@ -52,238 +182,174 @@ func TestArtifactDefineNewArtifact(t *testing.T) {
 	persistence := getUnitTestPersistence(utCtx, t, testDB)
 	validate := getUnitTestValidator(t)
 
-	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-artifact-parent")
+	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-define-parent")
+	object0 := defineUnitTestStorageObject(utCtx, t, persistence)
 
-	// Case 0: define an artifact without a description
-	objectKey0 := unitTestObjectKey(workspace.ID)
-	var artifact0 models.Artifact
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			var err error
-			artifact0, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-				WorkspaceID: workspace.ID,
-				Name:        "unit-test-artifact",
-				ObjectKey:   objectKey0,
-				MIMEType:    "text/plain",
-				Size:        1024,
-			})
-			return err
-		},
-	))
-	assert.NotEmpty(artifact0.ID)
-	assert.Equal(workspace.ID, artifact0.WorkspaceID)
-	assert.Equal("unit-test-artifact", artifact0.Name)
-	assert.Nil(artifact0.Description)
-	assert.Equal(objectKey0, artifact0.ObjectKey)
-	assert.Equal("text/plain", artifact0.MIMEType)
-	assert.Equal(int64(1024), artifact0.Size)
-	// the object is already in place at its final key, so the entry is committed directly as
-	// RECORDED - there is no pending state (DESIGN §6.1)
-	assert.Equal(models.ArtifactStateRecorded, artifact0.State)
-	// a new entry starts at the first content revision (DESIGN §2.2)
-	assert.Equal(int64(1), artifact0.Revision)
-
-	// Case 1: the entry persisted and reads back identically
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			readBack, err := dbClient.GetArtifact(ctx, artifact0.ID)
-			if err != nil {
-				return err
-			}
-			assert.Equal(artifact0.ID, readBack.ID)
-			assert.Equal(int64(1), readBack.Revision)
-			assert.Equal(artifact0.WorkspaceID, readBack.WorkspaceID)
-			assert.Equal(artifact0.Name, readBack.Name)
-			assert.Equal(artifact0.ObjectKey, readBack.ObjectKey)
-			assert.Equal(artifact0.MIMEType, readBack.MIMEType)
-			assert.Equal(artifact0.Size, readBack.Size)
-			assert.Equal(models.ArtifactStateRecorded, readBack.State)
-			assert.Nil(readBack.Description)
-			return nil
-		},
-	))
-
-	// Case 2: the NEW_ARTIFACT event captured the parent workspace and the backing object
-	{
-		var events []models.SystemEventAudit
-		assert.Nil(persistence.UseDatabaseInTransaction(
+	// helper: define an artifact, returning the define error
+	tryDefine := func(params db.NewArtifactParameter) error {
+		return persistence.UseDatabaseInTransaction(
 			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				events, err = dbClient.ListSystemEvents(ctx, db.SystemEventQueryFilter{
-					EventTypes: []models.SystemEventTypeENUM{models.SystemEventTypeNewArtifact},
-				})
+				_, err := dbClient.DefineNewArtifact(ctx, params)
 				return err
 			},
-		))
-		assert.Len(events, 1)
-		parsed, err := events[0].ParseMetadata(validate)
+		)
+	}
+
+	// Case 0: define an artifact. It starts at revision 1, with a first version as HEAD.
+	description := "unit test artifact description"
+	artifact0 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID,
+		Name:        "unit-test-artifact-0",
+		Description: &description,
+		ObjectID:    object0.ID,
+	})
+	assert.NotEmpty(artifact0.ID)
+	assert.Equal(workspace.ID, artifact0.WorkspaceID)
+	assert.Equal("unit-test-artifact-0", artifact0.Name)
+	if assert.NotNil(artifact0.Description) {
+		assert.Equal(description, *artifact0.Description)
+	}
+	assert.NotEmpty(artifact0.CurrentVersionID)
+	assert.Equal(int64(1), artifact0.Revision)
+	assert.Nil(artifact0.MaxVersions)
+
+	// the stored entry matches, HEAD included
+	{
+		readBack := readUnitTestArtifact(utCtx, t, persistence, artifact0.ID)
+		assert.Equal(artifact0.CurrentVersionID, readBack.CurrentVersionID)
+		assert.Equal(int64(1), readBack.Revision)
+	}
+
+	// the first version is the only version, on the given object
+	assert.Equal(
+		[]string{artifact0.CurrentVersionID},
+		unitTestVersionsOf(utCtx, t, persistence, artifact0.ID),
+	)
+	{
+		version, err := getUnitTestArtifactVersion(utCtx, persistence, artifact0.CurrentVersionID)
 		assert.Nil(err)
-		meta, ok := parsed.(models.SystemEventNewArtifact)
-		assert.True(ok, "expected SystemEventNewArtifact, got %T", parsed)
+		assert.Equal(artifact0.ID, version.ArtifactID)
+		if assert.NotNil(version.ObjectID) {
+			assert.Equal(object0.ID, *version.ObjectID)
+		}
+	}
+
+	// Case 1: the define records a new artifact event and a new version event
+	{
+		events := listUnitTestSystemEvents(
+			utCtx, t, persistence, models.SystemEventTypeNewArtifact,
+		)
+		assert.Len(events, 1)
+		meta := parseUnitTestEvent[models.SystemEventNewArtifact](t, validate, events[0])
 		assert.Equal(workspace.ID, meta.WorkspaceID)
 		assert.Equal(artifact0.ID, meta.ArtifactID)
 		assert.Equal(artifact0.Name, meta.ArtifactName)
-		assert.Equal(objectKey0, meta.ObjectKey)
-		assert.Equal("text/plain", meta.MIMEType)
-		assert.Equal(int64(1024), meta.Size)
+		assert.Equal(object0.ObjectKey, meta.ObjectKey)
+		assert.Equal(object0.MIMEType, meta.MIMEType)
+		assert.Equal(object0.Size, meta.Size)
+		assert.Equal(artifact0.CurrentVersionID, meta.VersionID)
+		assert.Equal(object0.ID, meta.ObjectID)
+
+		events = listUnitTestSystemEvents(
+			utCtx, t, persistence, models.SystemEventTypeNewArtifactVersion,
+		)
+		assert.Len(events, 1)
+		versionMeta := parseUnitTestEvent[models.SystemEventNewArtifactVersion](
+			t, validate, events[0],
+		)
+		assert.Equal(artifact0.CurrentVersionID, versionMeta.VersionID)
+		assert.Equal(object0.ID, versionMeta.ObjectID)
 	}
 
-	// Case 3: define an artifact with a description, and a zero-byte object
-	description := "unit test artifact description"
-	var artifact3 models.Artifact
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			var err error
-			artifact3, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-				WorkspaceID: workspace.ID,
-				Name:        "unit-test-artifact-described",
-				Description: &description,
-				ObjectKey:   unitTestObjectKey(workspace.ID),
-				MIMEType:    "application/octet-stream",
-				Size:        0,
-			})
-			return err
-		},
-	))
-	assert.NotNil(artifact3.Description)
-	assert.Equal(description, *artifact3.Description)
-	assert.Equal(int64(0), artifact3.Size)
-	// artifact IDs are ULIDs, so they are creation-ordered
-	assert.Greater(artifact3.ID, artifact0.ID)
-
-	// Case 4: artifact names are unique WITHIN a workspace
+	// Case 2: a version limit given at creation is stored
+	artifact2 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID,
+		Name:        "unit-test-artifact-2",
+		ObjectID:    object0.ID,
+		MaxVersions: intPtrOf(3),
+	})
+	if assert.NotNil(artifact2.MaxVersions) {
+		assert.Equal(3, *artifact2.MaxVersions)
+	}
 	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				_, err := dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-					WorkspaceID: workspace.ID,
-					Name:        "unit-test-artifact",
-					ObjectKey:   unitTestObjectKey(workspace.ID),
-					MIMEType:    "text/plain",
-					Size:        1,
-				})
-				return err
-			},
-		)
+		readBack := readUnitTestArtifact(utCtx, t, persistence, artifact2.ID)
+		if assert.NotNil(readBack.MaxVersions) {
+			assert.Equal(3, *readBack.MaxVersions)
+		}
+	}
+
+	// Case 3: the same object backs a second artifact; its first version points at it too
+	{
+		version, err := getUnitTestArtifactVersion(utCtx, persistence, artifact2.CurrentVersionID)
+		assert.Nil(err)
+		if assert.NotNil(version.ObjectID) {
+			assert.Equal(object0.ID, *version.ObjectID)
+		}
+	}
+
+	// Case 4: a storage object which does not exist is a NotFoundError
+	{
+		err := tryDefine(db.NewArtifactParameter{
+			WorkspaceID: workspace.ID,
+			Name:        "unit-test-artifact-no-object",
+			ObjectID:    ulid.Make().String(),
+		})
 		assert.NotNil(err)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, "unknown object")
 	}
 
-	// Case 5: ... but the same name is free in a different workspace
-	otherWorkspace := defineUnitTestWorkspace(
-		utCtx, t, persistence, "unit-test-artifact-other-parent",
-	)
-	var artifact5 models.Artifact
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			var err error
-			artifact5, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-				WorkspaceID: otherWorkspace.ID,
-				Name:        "unit-test-artifact",
-				ObjectKey:   unitTestObjectKey(otherWorkspace.ID),
-				MIMEType:    "text/plain",
-				Size:        7,
-			})
-			return err
-		},
-	))
-	assert.Equal(otherWorkspace.ID, artifact5.WorkspaceID)
-	assert.NotEqual(artifact0.ID, artifact5.ID)
-
-	// Case 6: the artifact name must satisfy the `valid_name` macro
-	for _, badName := range []string{"", "has space", "has/slash", "has.dot"} {
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				_, err := dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-					WorkspaceID: workspace.ID,
-					Name:        badName,
-					ObjectKey:   unitTestObjectKey(workspace.ID),
-					MIMEType:    "text/plain",
-					Size:        1,
-				})
-				return err
-			},
-		)
-		assert.NotNil(err, "name '%s' should be rejected", badName)
-		var validationError goutils.ValidationError
-		assert.True(errors.As(err, &validationError), "expected ValidationError, got %T", err)
-	}
-
-	// Case 7: the backing object fields are required, and the size may not be negative
+	// Case 5: bad parameters are a ValidationError
 	{
 		badParams := map[string]db.NewArtifactParameter{
-			"missing object key": {
-				WorkspaceID: workspace.ID,
-				Name:        "unit-test-artifact-no-key",
-				MIMEType:    "text/plain",
-				Size:        1,
-			},
-			"missing MIME type": {
-				WorkspaceID: workspace.ID,
-				Name:        "unit-test-artifact-no-mime",
-				ObjectKey:   unitTestObjectKey(workspace.ID),
-				Size:        1,
-			},
-			"negative size": {
-				WorkspaceID: workspace.ID,
-				Name:        "unit-test-artifact-negative",
-				ObjectKey:   unitTestObjectKey(workspace.ID),
-				MIMEType:    "text/plain",
-				Size:        -1,
+			"missing object ID": {
+				WorkspaceID: workspace.ID, Name: "unit-test-artifact-no-object-id",
 			},
 			"missing workspace ID": {
-				Name:      "unit-test-artifact-no-workspace",
-				ObjectKey: unitTestObjectKey(workspace.ID),
-				MIMEType:  "text/plain",
-				Size:      1,
+				Name: "unit-test-artifact-no-workspace", ObjectID: object0.ID,
 			},
+			"zero version limit": {
+				WorkspaceID: workspace.ID,
+				Name:        "unit-test-artifact-zero-limit",
+				ObjectID:    object0.ID,
+				MaxVersions: intPtrOf(0),
+			},
+		}
+		for _, badName := range []string{"", "has space", "has/slash", "has.dot"} {
+			badParams[fmt.Sprintf("name '%s'", badName)] = db.NewArtifactParameter{
+				WorkspaceID: workspace.ID, Name: badName, ObjectID: object0.ID,
+			}
 		}
 		for reason, params := range badParams {
-			err := persistence.UseDatabaseInTransaction(
-				utCtx, func(ctx context.Context, dbClient db.Database) error {
-					_, err := dbClient.DefineNewArtifact(ctx, params)
-					return err
-				},
-			)
+			err := tryDefine(params)
 			assert.NotNil(err, "%s should be rejected", reason)
-			var validationError goutils.ValidationError
-			assert.True(
-				errors.As(err, &validationError), "%s: expected ValidationError, got %T", reason, err,
-			)
+			assertUnitTestErrorType[goutils.ValidationError](t, err, reason)
 		}
 	}
 
-	// Case 8: an artifact can't hang off a workspace which does not exist - the parent
-	// association is a foreign key
-	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				_, err := dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-					WorkspaceID: uuid.NewString(),
-					Name:        "unit-test-artifact-orphan",
-					ObjectKey:   unitTestObjectKey(uuid.NewString()),
-					MIMEType:    "text/plain",
-					Size:        1,
-				})
-				return err
-			},
-		)
-		assert.NotNil(err)
-	}
+	// Case 6: a name already taken in the workspace is refused
+	assert.NotNil(tryDefine(db.NewArtifactParameter{
+		WorkspaceID: workspace.ID, Name: artifact0.Name, ObjectID: object0.ID,
+	}))
 
-	// Case 9: only the successful definitions were audited
-	{
-		var events []models.SystemEventAudit
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				events, err = dbClient.ListSystemEvents(ctx, db.SystemEventQueryFilter{
-					EventTypes: []models.SystemEventTypeENUM{models.SystemEventTypeNewArtifact},
-				})
-				return err
-			},
-		))
-		assert.Len(events, 3)
-	}
+	// Case 7: an artifact can't hang off a workspace which does not exist - the parent
+	// association is a foreign key
+	assert.NotNil(tryDefine(db.NewArtifactParameter{
+		WorkspaceID: uuid.NewString(), Name: "unit-test-artifact-orphan", ObjectID: object0.ID,
+	}))
+
+	// Case 8: only the successful definitions were stored and audited
+	assert.Len(listUnitTestSystemEvents(
+		utCtx, t, persistence, models.SystemEventTypeNewArtifact,
+	), 2)
+	assert.Len(listUnitTestSystemEvents(
+		utCtx, t, persistence, models.SystemEventTypeNewArtifactVersion,
+	), 2)
+	assert.Len(listUnitTestArtifactVersionIDs(
+		utCtx, t, persistence,
+		func(ctx context.Context, dbClient db.Database) ([]models.ArtifactVersion, error) {
+			return dbClient.ListArtifactVersions(ctx, db.ArtifactVersionQueryFilter{})
+		},
+	), 2)
 }
 
 func TestArtifactGetArtifact(t *testing.T) {
@@ -300,52 +366,30 @@ func TestArtifactGetArtifact(t *testing.T) {
 	otherWorkspace := defineUnitTestWorkspace(
 		utCtx, t, persistence, "unit-test-get-artifact-other-parent",
 	)
-
-	// helper: define an artifact under a given workspace
-	defineArtifact := func(workspaceID, name string) models.Artifact {
-		var artifact models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				artifact, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-					WorkspaceID: workspaceID,
-					Name:        name,
-					ObjectKey:   unitTestObjectKey(workspaceID),
-					MIMEType:    "text/plain",
-					Size:        16,
-				})
-				return err
-			},
-		))
-		return artifact
-	}
+	object := defineUnitTestStorageObject(utCtx, t, persistence)
 
 	// the same artifact name in two different workspaces, so a name lookup which ignored the
 	// workspace would be ambiguous
-	artifact0 := defineArtifact(workspace.ID, "unit-test-shared-name")
-	artifact1 := defineArtifact(otherWorkspace.ID, "unit-test-shared-name")
+	artifact0 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID, Name: "unit-test-shared-name", ObjectID: object.ID,
+	})
+	artifact1 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: otherWorkspace.ID, Name: "unit-test-shared-name", ObjectID: object.ID,
+	})
 
 	// Case 0: fetch by ID
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			readBack, err := dbClient.GetArtifact(ctx, artifact0.ID)
-			if err != nil {
-				return err
-			}
-			assert.Equal(artifact0.ID, readBack.ID)
-			assert.Equal(workspace.ID, readBack.WorkspaceID)
-			assert.Equal(artifact0.ObjectKey, readBack.ObjectKey)
-			return nil
-		},
-	))
+	{
+		readBack := readUnitTestArtifact(utCtx, t, persistence, artifact0.ID)
+		assert.Equal(artifact0.ID, readBack.ID)
+		assert.Equal(workspace.ID, readBack.WorkspaceID)
+		assert.Equal(artifact0.CurrentVersionID, readBack.CurrentVersionID)
+	}
 
 	// Case 1: fetch by (workspace, name) - backs the MCP layer's name -> ID resolution
 	// (DESIGN §3). The shared name resolves to a different entry in each workspace.
 	assert.Nil(persistence.UseDatabaseInTransaction(
 		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			readBack, err := dbClient.GetArtifactByName(
-				ctx, workspace.ID, "unit-test-shared-name",
-			)
+			readBack, err := dbClient.GetArtifactByName(ctx, workspace.ID, "unit-test-shared-name")
 			if err != nil {
 				return err
 			}
@@ -362,65 +406,131 @@ func TestArtifactGetArtifact(t *testing.T) {
 		},
 	))
 
-	// Case 2: an unknown ID surfaces a NotFoundError, not a SQLError
-	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				_, err := dbClient.GetArtifact(ctx, ulid.Make().String())
-				return err
-			},
-		)
-		assert.NotNil(err)
-		var notFound goutils.NotFoundError
-		assert.True(errors.As(err, &notFound), "expected NotFoundError, got %T", err)
+	// Case 2: an unknown ID, an unknown name, and a name which exists only under another
+	// workspace are all a NotFoundError
+	thirdWorkspace := defineUnitTestWorkspace(
+		utCtx, t, persistence, "unit-test-get-artifact-third-parent",
+	)
+	for reason, fetch := range map[string]func(ctx context.Context, dbClient db.Database) error{
+		"unknown ID": func(ctx context.Context, dbClient db.Database) error {
+			_, err := dbClient.GetArtifact(ctx, ulid.Make().String())
+			return err
+		},
+		"unknown name": func(ctx context.Context, dbClient db.Database) error {
+			_, err := dbClient.GetArtifactByName(ctx, workspace.ID, "unit-test-no-such-artifact")
+			return err
+		},
+		"name in another workspace": func(ctx context.Context, dbClient db.Database) error {
+			_, err := dbClient.GetArtifactByName(ctx, thirdWorkspace.ID, "unit-test-shared-name")
+			return err
+		},
+	} {
+		err := persistence.UseDatabaseInTransaction(utCtx, fetch)
+		assert.NotNil(err, reason)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, reason)
 	}
 
-	// Case 3: an unknown name surfaces a NotFoundError
-	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				_, err := dbClient.GetArtifactByName(ctx, workspace.ID, "unit-test-no-such-artifact")
-				return err
-			},
-		)
-		assert.NotNil(err)
-		var notFound goutils.NotFoundError
-		assert.True(errors.As(err, &notFound), "expected NotFoundError, got %T", err)
-	}
-
-	// Case 4: a name which exists, but under a different workspace, is still not found - the
-	// lookup is scoped to the parent
-	{
-		thirdWorkspace := defineUnitTestWorkspace(
-			utCtx, t, persistence, "unit-test-get-artifact-third-parent",
-		)
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				_, err := dbClient.GetArtifactByName(
-					ctx, thirdWorkspace.ID, "unit-test-shared-name",
-				)
-				return err
-			},
-		)
-		assert.NotNil(err)
-		var notFound goutils.NotFoundError
-		assert.True(errors.As(err, &notFound), "expected NotFoundError, got %T", err)
-	}
-
-	// Case 5: reading an artifact records no audit event - only the two NEW_ARTIFACT from the
+	// Case 3: reading an artifact records no audit event - only the two NEW_ARTIFACT from the
 	// setup were ever written
+	assert.Len(listUnitTestSystemEvents(
+		utCtx, t, persistence, models.SystemEventTypeNewArtifact,
+	), 2)
+}
+
+func TestArtifactGetArtifactWithHead(t *testing.T) {
+	assert := assert.New(t)
+	log.SetLevel(log.DebugLevel)
+
+	utCtx := context.Background()
+	testDB := fmt.Sprintf("/tmp/cairn_ut_%s.db", ulid.Make().String())
+	log.WithField("db", testDB).Debug("Test database")
+
+	persistence := getUnitTestPersistence(utCtx, t, testDB)
+
+	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-head-parent")
+	object0 := defineUnitTestStorageObject(utCtx, t, persistence)
+	object1 := defineUnitTestStorageObject(utCtx, t, persistence)
+	artifact := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID, Name: "unit-test-head-artifact", ObjectID: object0.ID,
+	})
+
+	// Every case reads by ID and by name; both reads return the same result
+	readBoth := func() (models.ArtifactWithHead, error) {
+		byID, err := readUnitTestArtifactWithHead(utCtx, persistence, artifact.ID)
+		if err != nil {
+			return byID, err
+		}
+		byName, err := readUnitTestArtifactByNameWithHead(
+			utCtx, persistence, workspace.ID, artifact.Name,
+		)
+		assert.Nil(err)
+		assert.Equal(byID, byName)
+		return byID, nil
+	}
+
+	// Case 0: the artifact comes with its HEAD version and the HEAD's object
 	{
-		var events []models.SystemEventAudit
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				events, err = dbClient.ListSystemEvents(ctx, db.SystemEventQueryFilter{
-					EventTypes: []models.SystemEventTypeENUM{models.SystemEventTypeNewArtifact},
-				})
-				return err
-			},
-		))
-		assert.Len(events, 2)
+		readBack, err := readBoth()
+		assert.Nil(err)
+		assert.Equal(models.HeadObjectStatePresent, readBack.HeadObjectState())
+		assert.Equal(artifact.ID, readBack.ID)
+		assert.Equal(artifact.Name, readBack.Name)
+		assert.Equal(artifact.CurrentVersionID, readBack.Head.ID)
+		assert.Equal(artifact.ID, readBack.Head.ArtifactID)
+		if assert.NotNil(readBack.Head.ObjectID) {
+			assert.Equal(object0.ID, *readBack.Head.ObjectID)
+		}
+		if assert.NotNil(readBack.HeadObject) {
+			assert.Equal(object0.ID, readBack.HeadObject.ID)
+			assert.Equal(object0.ObjectKey, readBack.HeadObject.ObjectKey)
+			assert.Equal(object0.Checksum, readBack.HeadObject.Checksum)
+			assert.Equal(object0.MIMEType, readBack.HeadObject.MIMEType)
+			assert.Equal(object0.Size, readBack.HeadObject.Size)
+		}
+	}
+
+	// Case 1: after an update, the read follows HEAD to the new version and object
+	assert.Nil(updateUnitTestArtifactObject(utCtx, persistence, artifact.ID, object1.ID, nil))
+	updated := readUnitTestArtifact(utCtx, t, persistence, artifact.ID)
+	{
+		readBack, err := readBoth()
+		assert.Nil(err)
+		assert.Equal(updated.CurrentVersionID, readBack.Head.ID)
+		assert.Equal(int64(2), readBack.Revision)
+		if assert.NotNil(readBack.HeadObject) {
+			assert.Equal(object1.ID, readBack.HeadObject.ID)
+		}
+	}
+
+	// Case 2: once the HEAD's bytes are lost, HEAD is still there but has no object
+	deleteUnitTestMissingStorageObject(utCtx, t, persistence, object1.ID)
+	{
+		readBack, err := readBoth()
+		assert.Nil(err)
+		assert.Equal(updated.CurrentVersionID, readBack.Head.ID)
+		assert.Nil(readBack.Head.ObjectID)
+		assert.Nil(readBack.HeadObject)
+		assert.Equal(models.HeadObjectStateMissing, readBack.HeadObjectState())
+	}
+
+	// Case 3: an unknown ID, an unknown name, or a name in another workspace is a NotFoundError
+	{
+		_, err := readUnitTestArtifactWithHead(utCtx, persistence, ulid.Make().String())
+		assert.NotNil(err)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, "unknown ID")
+	}
+	{
+		_, err := readUnitTestArtifactByNameWithHead(
+			utCtx, persistence, workspace.ID, "unit-test-head-unknown",
+		)
+		assert.NotNil(err)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, "unknown name")
+	}
+	{
+		other := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-head-other")
+		_, err := readUnitTestArtifactByNameWithHead(utCtx, persistence, other.ID, artifact.Name)
+		assert.NotNil(err)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, "name in another workspace")
 	}
 }
 
@@ -436,75 +546,46 @@ func TestArtifactUpdateName(t *testing.T) {
 	validate := getUnitTestValidator(t)
 
 	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-rename-parent")
+	object := defineUnitTestStorageObject(utCtx, t, persistence)
 
 	// helper: define an artifact under the parent workspace
 	defineArtifact := func(name string) models.Artifact {
-		var artifact models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				artifact, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-					WorkspaceID: workspace.ID,
-					Name:        name,
-					ObjectKey:   unitTestObjectKey(workspace.ID),
-					MIMEType:    "text/plain",
-					Size:        16,
-				})
-				return err
-			},
-		))
-		return artifact
+		return defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+			WorkspaceID: workspace.ID, Name: name, ObjectID: object.ID,
+		})
 	}
-
+	// helper: rename an artifact, returning the rename error
+	rename := func(artifactID, newName string) error {
+		return persistence.UseDatabaseInTransaction(
+			utCtx, func(ctx context.Context, dbClient db.Database) error {
+				return dbClient.UpdateArtifactName(ctx, artifactID, newName)
+			},
+		)
+	}
 	// helper: list the recorded artifact rename events
 	renameEvents := func() []models.SystemEventAudit {
-		var events []models.SystemEventAudit
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				events, err = dbClient.ListSystemEvents(ctx, db.SystemEventQueryFilter{
-					EventTypes: []models.SystemEventTypeENUM{models.SystemEventTypeRenameArtifact},
-				})
-				return err
-			},
-		))
-		return events
+		return listUnitTestSystemEvents(
+			utCtx, t, persistence, models.SystemEventTypeRenameArtifact,
+		)
 	}
 
 	artifact0 := defineArtifact("unit-test-original-artifact")
 
 	// Case 0: rename the artifact
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.UpdateArtifactName(ctx, artifact0.ID, "unit-test-renamed-artifact")
-		},
-	))
-
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			readBack, err := dbClient.GetArtifact(ctx, artifact0.ID)
-			if err != nil {
-				return err
-			}
-			assert.Equal("unit-test-renamed-artifact", readBack.Name)
-			// the object key carries a random suffix rather than the name, so a rename never
-			// touches the object store (DESIGN §2.2)
-			assert.Equal(artifact0.ObjectKey, readBack.ObjectKey)
-			assert.Equal(models.ArtifactStateRecorded, readBack.State)
-			// a rename is not a content change, so the revision is untouched (DESIGN §7.5.2)
-			assert.Equal(artifact0.Revision, readBack.Revision)
-			return nil
-		},
-	))
+	assert.Nil(rename(artifact0.ID, "unit-test-renamed-artifact"))
+	{
+		readBack := readUnitTestArtifact(utCtx, t, persistence, artifact0.ID)
+		assert.Equal("unit-test-renamed-artifact", readBack.Name)
+		// a rename is not a content change: HEAD and the revision are untouched (DESIGN §7.5.2)
+		assert.Equal(artifact0.CurrentVersionID, readBack.CurrentVersionID)
+		assert.Equal(artifact0.Revision, readBack.Revision)
+	}
 
 	// Case 1: the rename event captured both the old and the new name, plus the parent
 	{
 		events := renameEvents()
 		assert.Len(events, 1)
-		parsed, err := events[0].ParseMetadata(validate)
-		assert.Nil(err)
-		meta, ok := parsed.(models.SystemEventRenameArtifact)
-		assert.True(ok, "expected SystemEventRenameArtifact, got %T", parsed)
+		meta := parseUnitTestEvent[models.SystemEventRenameArtifact](t, validate, events[0])
 		assert.Equal(workspace.ID, meta.WorkspaceID)
 		assert.Equal(artifact0.ID, meta.ArtifactID)
 		assert.Equal("unit-test-original-artifact", meta.OldArtifactName)
@@ -515,53 +596,26 @@ func TestArtifactUpdateName(t *testing.T) {
 	artifact2 := defineArtifact("unit-test-original-artifact")
 
 	// Case 3: renaming onto a name already taken in the workspace fails, and records no event
-	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.UpdateArtifactName(ctx, artifact0.ID, artifact2.Name)
-			},
-		)
-		assert.NotNil(err)
-		assert.Len(renameEvents(), 1)
-	}
+	assert.NotNil(rename(artifact0.ID, artifact2.Name))
+	assert.Len(renameEvents(), 1)
 
 	// Case 4: an invalid new name is rejected before the update, and records no event
 	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.UpdateArtifactName(ctx, artifact0.ID, "not a valid name")
-			},
-		)
+		err := rename(artifact0.ID, "not a valid name")
 		assert.NotNil(err)
-		var validationError goutils.ValidationError
-		assert.True(errors.As(err, &validationError), "expected ValidationError, got %T", err)
+		assertUnitTestErrorType[goutils.ValidationError](t, err, "invalid name")
 		assert.Len(renameEvents(), 1)
-
-		// the stored name is untouched
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				readBack, err := dbClient.GetArtifact(ctx, artifact0.ID)
-				if err != nil {
-					return err
-				}
-				assert.Equal("unit-test-renamed-artifact", readBack.Name)
-				return nil
-			},
-		))
+		assert.Equal(
+			"unit-test-renamed-artifact",
+			readUnitTestArtifact(utCtx, t, persistence, artifact0.ID).Name,
+		)
 	}
 
 	// Case 5: renaming an unknown artifact surfaces a NotFoundError
 	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.UpdateArtifactName(
-					ctx, ulid.Make().String(), "unit-test-orphan-rename",
-				)
-			},
-		)
+		err := rename(ulid.Make().String(), "unit-test-orphan-rename")
 		assert.NotNil(err)
-		var notFound goutils.NotFoundError
-		assert.True(errors.As(err, &notFound), "expected NotFoundError, got %T", err)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, "unknown artifact")
 		assert.Len(renameEvents(), 1)
 	}
 }
@@ -577,89 +631,56 @@ func TestArtifactUpdateDescription(t *testing.T) {
 	persistence := getUnitTestPersistence(utCtx, t, testDB)
 
 	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-describe-parent")
+	object := defineUnitTestStorageObject(utCtx, t, persistence)
 
 	originalDescription := "unit test original artifact description"
-	var artifact0 models.Artifact
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			var err error
-			artifact0, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-				WorkspaceID: workspace.ID,
-				Name:        "unit-test-described-artifact",
-				Description: &originalDescription,
-				ObjectKey:   unitTestObjectKey(workspace.ID),
-				MIMEType:    "text/plain",
-				Size:        16,
-			})
-			return err
-		},
-	))
+	artifact0 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID,
+		Name:        "unit-test-described-artifact",
+		Description: &originalDescription,
+		ObjectID:    object.ID,
+	})
 
-	// helper: read the artifact's current description
-	readDescription := func() *string {
-		var artifact models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
+	// helper: change the artifact's description, returning the update error
+	describe := func(artifactID string, description *string) error {
+		return persistence.UseDatabaseInTransaction(
 			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				artifact, err = dbClient.GetArtifact(ctx, artifact0.ID)
-				return err
+				return dbClient.UpdateArtifactDescription(ctx, artifactID, description)
 			},
-		))
-		return artifact.Description
+		)
 	}
 
 	// Case 0: change the description
 	newDescription := "unit test new artifact description"
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.UpdateArtifactDescription(ctx, artifact0.ID, &newDescription)
-		},
-	))
-	readBack := readDescription()
-	assert.NotNil(readBack)
-	assert.Equal(newDescription, *readBack)
+	assert.Nil(describe(artifact0.ID, &newDescription))
+	{
+		readBack := readUnitTestArtifact(utCtx, t, persistence, artifact0.ID).Description
+		if assert.NotNil(readBack) {
+			assert.Equal(newDescription, *readBack)
+		}
+	}
 
 	// Case 1: a nil description clears the column
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.UpdateArtifactDescription(ctx, artifact0.ID, nil)
-		},
-	))
-	assert.Nil(readDescription())
+	assert.Nil(describe(artifact0.ID, nil))
+	assert.Nil(readUnitTestArtifact(utCtx, t, persistence, artifact0.ID).Description)
 
-	// Case 2: the description change left the backing object alone
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			artifact, err := dbClient.GetArtifact(ctx, artifact0.ID)
-			if err != nil {
-				return err
-			}
-			assert.Equal(artifact0.ObjectKey, artifact.ObjectKey)
-			assert.Equal(artifact0.Size, artifact.Size)
-			assert.Equal(models.ArtifactStateRecorded, artifact.State)
-			// a description change is not a content change, so the revision is untouched
-			// (DESIGN §7.5.2)
-			assert.Equal(artifact0.Revision, artifact.Revision)
-			return nil
-		},
-	))
+	// Case 2: a description change is not a content change: HEAD and the revision are
+	// untouched (DESIGN §7.5.2)
+	{
+		readBack := readUnitTestArtifact(utCtx, t, persistence, artifact0.ID)
+		assert.Equal(artifact0.CurrentVersionID, readBack.CurrentVersionID)
+		assert.Equal(artifact0.Revision, readBack.Revision)
+	}
 
 	// Case 3: describing an unknown artifact surfaces a NotFoundError
 	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.UpdateArtifactDescription(
-					ctx, ulid.Make().String(), &newDescription,
-				)
-			},
-		)
+		err := describe(ulid.Make().String(), &newDescription)
 		assert.NotNil(err)
-		var notFound goutils.NotFoundError
-		assert.True(errors.As(err, &notFound), "expected NotFoundError, got %T", err)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, "unknown artifact")
 	}
 
-	// Case 4: a description change is not an audited event, so only the NEW_WORKSPACE and
-	// NEW_ARTIFACT from the setup were ever recorded
+	// Case 4: a description change is not an audited event, so only the setup's events were
+	// ever recorded
 	{
 		var events []models.SystemEventAudit
 		assert.Nil(persistence.UseDatabaseInTransaction(
@@ -669,9 +690,19 @@ func TestArtifactUpdateDescription(t *testing.T) {
 				return err
 			},
 		))
-		assert.Len(events, 2)
-		assert.Equal(models.SystemEventTypeNewWorkspace, events[0].EventType)
-		assert.Equal(models.SystemEventTypeNewArtifact, events[1].EventType)
+		eventTypes := []models.SystemEventTypeENUM{}
+		for _, event := range events {
+			eventTypes = append(eventTypes, event.EventType)
+		}
+		assert.ElementsMatch(
+			[]models.SystemEventTypeENUM{
+				models.SystemEventTypeNewWorkspace,
+				models.SystemEventTypeNewStorageObject,
+				models.SystemEventTypeNewArtifact,
+				models.SystemEventTypeNewArtifactVersion,
+			},
+			eventTypes,
+		)
 	}
 }
 
@@ -686,216 +717,105 @@ func TestArtifactUpdateObject(t *testing.T) {
 	persistence := getUnitTestPersistence(utCtx, t, testDB)
 	validate := getUnitTestValidator(t)
 
-	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-update-object-parent")
+	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-update-parent")
+	object0 := defineUnitTestStorageObject(utCtx, t, persistence)
+	object1 := defineUnitTestStorageObject(utCtx, t, persistence)
+	artifact := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID, Name: "unit-test-updated-artifact", ObjectID: object0.ID,
+	})
+	version0 := artifact.CurrentVersionID
 
-	originalKey := unitTestObjectKey(workspace.ID)
-	var artifact0 models.Artifact
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			var err error
-			artifact0, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-				WorkspaceID: workspace.ID,
-				Name:        "unit-test-update-object-artifact",
-				ObjectKey:   originalKey,
-				MIMEType:    "text/plain",
-				Size:        100,
-			})
-			return err
-		},
-	))
-
-	// helper: list the recorded object update events
-	updateEvents := func() []models.SystemEventAudit {
-		var events []models.SystemEventAudit
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				events, err = dbClient.ListSystemEvents(ctx, db.SystemEventQueryFilter{
-					EventTypes: []models.SystemEventTypeENUM{
-						models.SystemEventTypeUpdateArtifactObject,
-					},
-				})
-				return err
-			},
-		))
-		return events
+	// helper: list the recorded HEAD move events
+	moveEvents := func() []models.SystemEventAudit {
+		return listUnitTestSystemEvents(
+			utCtx, t, persistence, models.SystemEventTypeMoveArtifactHead,
+		)
 	}
-
-	// helper: read the artifact back
-	readArtifact := func() models.Artifact {
-		var artifact models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				artifact, err = dbClient.GetArtifact(ctx, artifact0.ID)
-				return err
-			},
-		))
-		return artifact
-	}
-
-	// Case 0: repoint the artifact at a new object. The update writes a NEW key and flips the
-	// row over to it - the old object is orphaned for the reaping GC (DESIGN §6.3).
-	secondKey := unitTestObjectKey(workspace.ID)
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.UpdateArtifactObject(
-				ctx, artifact0.ID, secondKey, "application/json", 250, nil,
-			)
-		},
-	))
-
-	{
-		readBack := readArtifact()
-		assert.Equal(secondKey, readBack.ObjectKey)
-		assert.NotEqual(originalKey, readBack.ObjectKey)
-		assert.Equal("application/json", readBack.MIMEType)
-		assert.Equal(int64(250), readBack.Size)
-		assert.Equal(models.ArtifactStateRecorded, readBack.State)
-		// every content change raises the revision by one (DESIGN §7.5.2)
-		assert.Equal(int64(2), readBack.Revision)
-		// the update repoints the object only - the identity of the artifact is unchanged
-		assert.Equal(artifact0.ID, readBack.ID)
-		assert.Equal(artifact0.Name, readBack.Name)
-		assert.Equal(artifact0.WorkspaceID, readBack.WorkspaceID)
-	}
-
-	// Case 1: the update event captured BOTH the outgoing and the incoming object. The old key
-	// recorded here is the audit trail's only record of what the orphan was.
-	{
-		events := updateEvents()
-		assert.Len(events, 1)
-		parsed, err := events[0].ParseMetadata(validate)
+	// helper: the object a version points at
+	objectOf := func(versionID string) string {
+		version, err := getUnitTestArtifactVersion(utCtx, persistence, versionID)
 		assert.Nil(err)
-		meta, ok := parsed.(models.SystemEventUpdateArtifactObject)
-		assert.True(ok, "expected SystemEventUpdateArtifactObject, got %T", parsed)
+		if assert.NotNil(version.ObjectID) {
+			return *version.ObjectID
+		}
+		return ""
+	}
+
+	// Case 0: an update adds a version on the new object, moves HEAD to it, and raises the
+	// revision by one
+	assert.Nil(updateUnitTestArtifactObject(utCtx, persistence, artifact.ID, object1.ID, nil))
+	updated := readUnitTestArtifact(utCtx, t, persistence, artifact.ID)
+	version1 := updated.CurrentVersionID
+	assert.NotEqual(version0, version1)
+	assert.Equal(int64(2), updated.Revision)
+	assert.Equal([]string{version0, version1}, unitTestVersionsOf(utCtx, t, persistence, artifact.ID))
+	assert.Equal(object1.ID, objectOf(version1))
+	// the previous version is kept, unchanged
+	assert.Equal(object0.ID, objectOf(version0))
+
+	// Case 1: the update records a new version event and a HEAD move event
+	{
+		events := listUnitTestSystemEvents(
+			utCtx, t, persistence, models.SystemEventTypeNewArtifactVersion,
+		)
+		assert.Len(events, 2)
+
+		moves := moveEvents()
+		assert.Len(moves, 1)
+		meta := parseUnitTestEvent[models.SystemEventMoveArtifactHead](t, validate, moves[0])
 		assert.Equal(workspace.ID, meta.WorkspaceID)
-		assert.Equal(artifact0.ID, meta.ArtifactID)
-		assert.Equal(artifact0.Name, meta.ArtifactName)
-		assert.Equal(originalKey, meta.OldObjectKey)
-		assert.Equal("text/plain", meta.OldMIMEType)
-		assert.Equal(int64(100), meta.OldSize)
-		assert.Equal(secondKey, meta.NewObjectKey)
-		assert.Equal("application/json", meta.NewMIMEType)
-		assert.Equal(int64(250), meta.NewSize)
+		assert.Equal(artifact.ID, meta.ArtifactID)
+		assert.Equal(artifact.Name, meta.ArtifactName)
+		assert.Equal(version0, meta.OldVersionID)
+		assert.Equal(version1, meta.NewVersionID)
 		assert.Equal(int64(1), meta.OldRevision)
 		assert.Equal(int64(2), meta.NewRevision)
 	}
 
-	// Case 2: a second update chains off the first - the old values are now the previous
-	// update's new values
-	thirdKey := unitTestObjectKey(workspace.ID)
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.UpdateArtifactObject(
-				ctx, artifact0.ID, thirdKey, "text/csv", 0, nil,
-			)
-		},
-	))
-	{
-		events := updateEvents()
-		assert.Len(events, 2)
-		// ListSystemEvents orders by id (ULID), so the last entry is the most recent
-		parsed, err := events[1].ParseMetadata(validate)
-		assert.Nil(err)
-		meta, ok := parsed.(models.SystemEventUpdateArtifactObject)
-		assert.True(ok, "expected SystemEventUpdateArtifactObject, got %T", parsed)
-		assert.Equal(secondKey, meta.OldObjectKey)
-		assert.Equal("application/json", meta.OldMIMEType)
-		assert.Equal(int64(250), meta.OldSize)
-		assert.Equal(thirdKey, meta.NewObjectKey)
-		assert.Equal("text/csv", meta.NewMIMEType)
-		assert.Equal(int64(0), meta.NewSize)
-		assert.Equal(int64(2), meta.OldRevision)
-		assert.Equal(int64(3), meta.NewRevision)
-	}
+	// Case 2: an update on the object HEAD already uses still adds a version
+	assert.Nil(updateUnitTestArtifactObject(utCtx, persistence, artifact.ID, object1.ID, nil))
+	updated = readUnitTestArtifact(utCtx, t, persistence, artifact.ID)
+	version2 := updated.CurrentVersionID
+	assert.NotEqual(version1, version2)
+	assert.Equal(int64(3), updated.Revision)
+	assert.Equal(object1.ID, objectOf(version2))
 
-	// Case 3: an update restores a quarantined artifact to RECORDED, so re-uploading the bytes
-	// of an artifact whose object went missing brings it back into service
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.MarkArtifactMissingObject(ctx, artifact0.ID)
-		},
-	))
-	{
-		readBack := readArtifact()
-		assert.Equal(models.ArtifactStateMissingObject, readBack.State)
-		// quarantine changes the state only, never the content revision
-		assert.Equal(int64(3), readBack.Revision)
-	}
+	// Case 3: an update can go back to an object an older version uses
+	assert.Nil(updateUnitTestArtifactObject(utCtx, persistence, artifact.ID, object0.ID, nil))
+	updated = readUnitTestArtifact(utCtx, t, persistence, artifact.ID)
+	assert.Equal(int64(4), updated.Revision)
+	assert.Equal(object0.ID, objectOf(updated.CurrentVersionID))
+	assert.Len(unitTestVersionsOf(utCtx, t, persistence, artifact.ID), 4)
 
-	recoveryKey := unitTestObjectKey(workspace.ID)
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.UpdateArtifactObject(
-				ctx, artifact0.ID, recoveryKey, "text/plain", 42, nil,
-			)
+	// Case 4: an unknown artifact or object is a NotFoundError, and a missing object ID is a
+	// ValidationError. None of them change anything.
+	for reason, check := range map[string]func(err error){
+		"unknown artifact": func(err error) {
+			assertUnitTestErrorType[goutils.NotFoundError](t, err, "unknown artifact")
 		},
-	))
-	{
-		readBack := readArtifact()
-		assert.Equal(models.ArtifactStateRecorded, readBack.State)
-		assert.Equal(recoveryKey, readBack.ObjectKey)
-		assert.Equal(int64(42), readBack.Size)
-		// the restore is a content change like any other: the revision goes up and is never
-		// reset (DESIGN §7.5.2)
-		assert.Equal(int64(4), readBack.Revision)
-		assert.Len(updateEvents(), 3)
-	}
-
-	// Case 4: an invalid new object is rejected before the update, and records no event
-	{
-		badUpdates := map[string]struct {
-			objectKey string
-			mimeType  string
-			size      int64
-		}{
-			"missing object key": {objectKey: "", mimeType: "text/plain", size: 1},
-			"missing MIME type": {
-				objectKey: unitTestObjectKey(workspace.ID), mimeType: "", size: 1,
-			},
-			"negative size": {
-				objectKey: unitTestObjectKey(workspace.ID), mimeType: "text/plain", size: -1,
-			},
+		"unknown object": func(err error) {
+			assertUnitTestErrorType[goutils.NotFoundError](t, err, "unknown object")
+		},
+		"no object": func(err error) {
+			assertUnitTestErrorType[goutils.ValidationError](t, err, "no object")
+		},
+	} {
+		artifactID, objectID := artifact.ID, object1.ID
+		switch reason {
+		case "unknown artifact":
+			artifactID = ulid.Make().String()
+		case "unknown object":
+			objectID = ulid.Make().String()
+		case "no object":
+			objectID = ""
 		}
-		for reason, update := range badUpdates {
-			err := persistence.UseDatabaseInTransaction(
-				utCtx, func(ctx context.Context, dbClient db.Database) error {
-					return dbClient.UpdateArtifactObject(
-						ctx, artifact0.ID, update.objectKey, update.mimeType, update.size, nil,
-					)
-				},
-			)
-			assert.NotNil(err, "%s should be rejected", reason)
-			var validationError goutils.ValidationError
-			assert.True(
-				errors.As(err, &validationError), "%s: expected ValidationError, got %T", reason, err,
-			)
-		}
-		assert.Len(updateEvents(), 3)
-
-		// the stored object reference is untouched
-		readBack := readArtifact()
-		assert.Equal(recoveryKey, readBack.ObjectKey)
-		assert.Equal("text/plain", readBack.MIMEType)
-		assert.Equal(int64(42), readBack.Size)
-		assert.Equal(int64(4), readBack.Revision)
+		err := updateUnitTestArtifactObject(utCtx, persistence, artifactID, objectID, nil)
+		assert.NotNil(err, reason)
+		check(err)
 	}
-
-	// Case 5: updating an unknown artifact surfaces a NotFoundError and records nothing
-	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.UpdateArtifactObject(
-					ctx, ulid.Make().String(), unitTestObjectKey(workspace.ID), "text/plain", 1, nil,
-				)
-			},
-		)
-		assert.NotNil(err)
-		var notFound goutils.NotFoundError
-		assert.True(errors.As(err, &notFound), "expected NotFoundError, got %T", err)
-		assert.Len(updateEvents(), 3)
-	}
+	assert.Equal(int64(4), readUnitTestArtifact(utCtx, t, persistence, artifact.ID).Revision)
+	assert.Len(unitTestVersionsOf(utCtx, t, persistence, artifact.ID), 4)
+	assert.Len(moveEvents(), 3)
 }
 
 func TestArtifactUpdateObjectExpectedRevision(t *testing.T) {
@@ -907,176 +827,65 @@ func TestArtifactUpdateObjectExpectedRevision(t *testing.T) {
 	log.WithField("db", testDB).Debug("Test database")
 
 	persistence := getUnitTestPersistence(utCtx, t, testDB)
-	validate := getUnitTestValidator(t)
 
-	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-guarded-update-parent")
+	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-cas-parent")
+	object0 := defineUnitTestStorageObject(utCtx, t, persistence)
+	object1 := defineUnitTestStorageObject(utCtx, t, persistence)
+	artifact := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID, Name: "unit-test-cas-artifact", ObjectID: object0.ID,
+	})
 
-	var artifact0 models.Artifact
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			var err error
-			artifact0, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-				WorkspaceID: workspace.ID,
-				Name:        "unit-test-guarded-update-artifact",
-				ObjectKey:   unitTestObjectKey(workspace.ID),
-				MIMEType:    "text/plain",
-				Size:        100,
-			})
-			return err
-		},
+	// helper: count the HEAD move events
+	moveCount := func() int {
+		return len(listUnitTestSystemEvents(
+			utCtx, t, persistence, models.SystemEventTypeMoveArtifactHead,
+		))
+	}
+
+	// Case 0: an update guarded by the current revision goes through
+	assert.Nil(updateUnitTestArtifactObject(
+		utCtx, persistence, artifact.ID, object1.ID, int64Ptr(1),
 	))
-	assert.Equal(int64(1), artifact0.Revision)
+	assert.Equal(int64(2), readUnitTestArtifact(utCtx, t, persistence, artifact.ID).Revision)
 
-	// helper: point the artifact at a new object, optionally guarded by an expected revision
-	updateObject := func(objectKey string, size int64, expectedRevision *int64) error {
-		return persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.UpdateArtifactObject(
-					ctx, artifact0.ID, objectKey, "text/plain", size, expectedRevision,
-				)
-			},
+	// Case 1: an update guarded by a revision the artifact has moved past is a conflict. It
+	// leaves no new version behind, and records nothing.
+	for _, expected := range []int64{1, 5} {
+		err := updateUnitTestArtifactObject(
+			utCtx, persistence, artifact.ID, object0.ID, int64Ptr(expected),
 		)
+		reason := fmt.Sprintf("expected revision %d", expected)
+		assert.NotNil(err, reason)
+		assertUnitTestErrorType[models.ArtifactRevisionConflictError](t, err, reason)
+		assertUnitTestErrorType[goutils.ConsistencyError](t, err, reason)
 	}
-
-	// helper: read the artifact back
-	readArtifact := func() models.Artifact {
-		var artifact models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				artifact, err = dbClient.GetArtifact(ctx, artifact0.ID)
-				return err
-			},
-		))
-		return artifact
-	}
-
-	// helper: list the recorded object update events
-	updateEvents := func() []models.SystemEventAudit {
-		var events []models.SystemEventAudit
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				events, err = dbClient.ListSystemEvents(ctx, db.SystemEventQueryFilter{
-					EventTypes: []models.SystemEventTypeENUM{
-						models.SystemEventTypeUpdateArtifactObject,
-					},
-				})
-				return err
-			},
-		))
-		return events
-	}
-
-	revision := func(value int64) *int64 { return &value }
-
-	// Case 0: an update guarded by the current revision lands and raises it by one
-	secondKey := unitTestObjectKey(workspace.ID)
-	assert.Nil(updateObject(secondKey, 200, revision(1)))
 	{
-		readBack := readArtifact()
-		assert.Equal(secondKey, readBack.ObjectKey)
-		assert.Equal(int64(200), readBack.Size)
+		readBack := readUnitTestArtifact(utCtx, t, persistence, artifact.ID)
 		assert.Equal(int64(2), readBack.Revision)
-
-		events := updateEvents()
-		assert.Len(events, 1)
-		parsed, err := events[0].ParseMetadata(validate)
-		assert.Nil(err)
-		meta, ok := parsed.(models.SystemEventUpdateArtifactObject)
-		assert.True(ok, "expected SystemEventUpdateArtifactObject, got %T", parsed)
-		assert.Equal(int64(1), meta.OldRevision)
-		assert.Equal(int64(2), meta.NewRevision)
+		assert.Len(unitTestVersionsOf(utCtx, t, persistence, artifact.ID), 2)
+		assert.Equal(1, moveCount())
 	}
 
-	// Case 1: an update guarded by a revision the entry has moved past is refused by the
-	// update's own WHERE clause. The refusal is a conflict, distinct from every other failed
-	// precondition, and leaves both the entry and the audit trail untouched.
-	{
-		err := updateObject(unitTestObjectKey(workspace.ID), 300, revision(1))
-		assert.NotNil(err)
-		var conflict models.ArtifactRevisionConflictError
-		assert.True(
-			errors.As(err, &conflict), "expected ArtifactRevisionConflictError, got %T", err,
+	// Case 2: an expected revision below 1 is a ValidationError
+	for _, expected := range []int64{0, -1} {
+		err := updateUnitTestArtifactObject(
+			utCtx, persistence, artifact.ID, object0.ID, int64Ptr(expected),
 		)
-		// generic handling still sees a precondition the caller can act on
-		var consistency goutils.ConsistencyError
-		assert.True(errors.As(err, &consistency), "expected ConsistencyError, got %T", err)
-
-		readBack := readArtifact()
-		assert.Equal(secondKey, readBack.ObjectKey)
-		assert.Equal("text/plain", readBack.MIMEType)
-		assert.Equal(int64(200), readBack.Size)
-		assert.Equal(int64(2), readBack.Revision)
-		assert.Len(updateEvents(), 1)
+		reason := fmt.Sprintf("expected revision %d", expected)
+		assert.NotNil(err, reason)
+		assertUnitTestErrorType[goutils.ValidationError](t, err, reason)
 	}
 
-	// Case 2: unguarded updates are last-writer-wins. Both land, and each raises the revision.
-	thirdKey := unitTestObjectKey(workspace.ID)
-	fourthKey := unitTestObjectKey(workspace.ID)
-	assert.Nil(updateObject(thirdKey, 300, nil))
-	assert.Nil(updateObject(fourthKey, 400, nil))
-	{
-		readBack := readArtifact()
-		assert.Equal(fourthKey, readBack.ObjectKey)
-		assert.Equal(int64(400), readBack.Size)
-		assert.Equal(int64(4), readBack.Revision)
-		assert.Len(updateEvents(), 3)
-	}
-
-	// Case 3: because an unguarded update still raises the revision, a guarded writer whose
-	// read predates it is refused rather than silently overwriting the newer content
-	{
-		err := updateObject(unitTestObjectKey(workspace.ID), 500, revision(2))
-		assert.NotNil(err)
-		var conflict models.ArtifactRevisionConflictError
-		assert.True(
-			errors.As(err, &conflict), "expected ArtifactRevisionConflictError, got %T", err,
-		)
-		readBack := readArtifact()
-		assert.Equal(fourthKey, readBack.ObjectKey)
-		assert.Equal(int64(4), readBack.Revision)
-		assert.Len(updateEvents(), 3)
-	}
-
-	// Case 4: an expected revision below 1 names no revision at all, and is rejected before
-	// the update
-	for _, bad := range []int64{0, -1} {
-		err := updateObject(unitTestObjectKey(workspace.ID), 1, revision(bad))
-		assert.NotNil(err, "expected revision %d should be rejected", bad)
-		var validationError goutils.ValidationError
-		assert.True(
-			errors.As(err, &validationError),
-			"expected revision %d: expected ValidationError, got %T", bad, err,
-		)
-	}
-	assert.Equal(int64(4), readArtifact().Revision)
-	assert.Len(updateEvents(), 3)
-
-	// Case 5: a guarded update of an unknown artifact surfaces a NotFoundError, not a conflict
-	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.UpdateArtifactObject(
-					ctx,
-					ulid.Make().String(),
-					unitTestObjectKey(workspace.ID),
-					"text/plain",
-					1,
-					revision(1),
-				)
-			},
-		)
-		assert.NotNil(err)
-		var notFound goutils.NotFoundError
-		assert.True(errors.As(err, &notFound), "expected NotFoundError, got %T", err)
-		var conflict models.ArtifactRevisionConflictError
-		assert.False(errors.As(err, &conflict), "an unknown artifact is not a conflict")
-		assert.Len(updateEvents(), 3)
-	}
+	// Case 3: guarded by the new current revision, the next update goes through
+	assert.Nil(updateUnitTestArtifactObject(
+		utCtx, persistence, artifact.ID, object0.ID, int64Ptr(2),
+	))
+	assert.Equal(int64(3), readUnitTestArtifact(utCtx, t, persistence, artifact.ID).Revision)
+	assert.Len(unitTestVersionsOf(utCtx, t, persistence, artifact.ID), 3)
+	assert.Equal(2, moveCount())
 }
 
-func TestArtifactMarkMissingObject(t *testing.T) {
+func TestArtifactMoveArtifactHead(t *testing.T) {
 	assert := assert.New(t)
 	log.SetLevel(log.DebugLevel)
 
@@ -1087,156 +896,267 @@ func TestArtifactMarkMissingObject(t *testing.T) {
 	persistence := getUnitTestPersistence(utCtx, t, testDB)
 	validate := getUnitTestValidator(t)
 
-	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-missing-object-parent")
+	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-move-parent")
+	object0 := defineUnitTestStorageObject(utCtx, t, persistence)
+	object1 := defineUnitTestStorageObject(utCtx, t, persistence)
+	artifact := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID, Name: "unit-test-moved-artifact", ObjectID: object0.ID,
+	})
+	other := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID, Name: "unit-test-other-artifact", ObjectID: object0.ID,
+	})
+	version0 := artifact.CurrentVersionID
+	assert.Nil(updateUnitTestArtifactObject(utCtx, persistence, artifact.ID, object1.ID, nil))
+	version1 := readUnitTestArtifact(utCtx, t, persistence, artifact.ID).CurrentVersionID
 
-	originalKey := unitTestObjectKey(workspace.ID)
-	var artifact0 models.Artifact
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			var err error
-			artifact0, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-				WorkspaceID: workspace.ID,
-				Name:        "unit-test-missing-object-artifact",
-				ObjectKey:   originalKey,
-				MIMEType:    "text/plain",
-				Size:        512,
-			})
-			return err
-		},
-	))
+	// helper: list the recorded HEAD move events of the artifact
+	moveEvents := func() []models.SystemEventMoveArtifactHead {
+		moves := []models.SystemEventMoveArtifactHead{}
+		for _, event := range listUnitTestSystemEvents(
+			utCtx, t, persistence, models.SystemEventTypeMoveArtifactHead,
+		) {
+			moves = append(
+				moves, parseUnitTestEvent[models.SystemEventMoveArtifactHead](t, validate, event),
+			)
+		}
+		return moves
+	}
 
-	// helper: list the recorded missing object events
-	missingEvents := func() []models.SystemEventAudit {
-		var events []models.SystemEventAudit
-		assert.Nil(persistence.UseDatabaseInTransaction(
+	// Case 0: move HEAD back to the first version. The revision still goes up, and no version
+	// is added.
+	assert.Nil(moveUnitTestArtifactHead(utCtx, persistence, artifact.ID, version0, nil))
+	{
+		readBack := readUnitTestArtifact(utCtx, t, persistence, artifact.ID)
+		assert.Equal(version0, readBack.CurrentVersionID)
+		assert.Equal(int64(3), readBack.Revision)
+		assert.Equal(
+			[]string{version0, version1}, unitTestVersionsOf(utCtx, t, persistence, artifact.ID),
+		)
+
+		moves := moveEvents()
+		assert.Len(moves, 2)
+		last := moves[len(moves)-1]
+		assert.Equal(version1, last.OldVersionID)
+		assert.Equal(version0, last.NewVersionID)
+		assert.Equal(int64(2), last.OldRevision)
+		assert.Equal(int64(3), last.NewRevision)
+	}
+
+	// Case 1: a move to the version already at HEAD is still a move
+	assert.Nil(moveUnitTestArtifactHead(utCtx, persistence, artifact.ID, version0, nil))
+	assert.Equal(int64(4), readUnitTestArtifact(utCtx, t, persistence, artifact.ID).Revision)
+
+	// Case 2: another artifact's version, an unknown version, and an unknown artifact are all a
+	// NotFoundError
+	for reason, params := range map[string][2]string{
+		"another artifact's version": {artifact.ID, other.CurrentVersionID},
+		"unknown version":            {artifact.ID, ulid.Make().String()},
+		"unknown artifact":           {ulid.Make().String(), version0},
+	} {
+		err := moveUnitTestArtifactHead(utCtx, persistence, params[0], params[1], nil)
+		assert.NotNil(err, reason)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, reason)
+	}
+
+	// Case 3: the expected revision guards a move like it guards an update
+	{
+		err := moveUnitTestArtifactHead(utCtx, persistence, artifact.ID, version1, int64Ptr(3))
+		assert.NotNil(err)
+		assertUnitTestErrorType[models.ArtifactRevisionConflictError](t, err, "stale revision")
+
+		err = moveUnitTestArtifactHead(utCtx, persistence, artifact.ID, version1, int64Ptr(0))
+		assert.NotNil(err)
+		assertUnitTestErrorType[goutils.ValidationError](t, err, "revision 0")
+
+		assert.Nil(moveUnitTestArtifactHead(utCtx, persistence, artifact.ID, version1, int64Ptr(4)))
+		readBack := readUnitTestArtifact(utCtx, t, persistence, artifact.ID)
+		assert.Equal(version1, readBack.CurrentVersionID)
+		assert.Equal(int64(5), readBack.Revision)
+	}
+
+	// Case 4: HEAD can move off a version whose bytes were lost, but not onto one
+	deleteUnitTestMissingStorageObject(utCtx, t, persistence, object1.ID)
+	assert.Nil(moveUnitTestArtifactHead(utCtx, persistence, artifact.ID, version0, nil))
+	{
+		err := moveUnitTestArtifactHead(utCtx, persistence, artifact.ID, version1, nil)
+		assert.NotNil(err)
+		assertUnitTestErrorType[goutils.ConsistencyError](t, err, "lost content")
+		readBack := readUnitTestArtifact(utCtx, t, persistence, artifact.ID)
+		assert.Equal(version0, readBack.CurrentVersionID)
+		assert.Equal(int64(6), readBack.Revision)
+	}
+
+	// Case 5: the refused moves recorded nothing
+	assert.Len(moveEvents(), 5)
+}
+
+func TestArtifactVersionLimit(t *testing.T) {
+	assert := assert.New(t)
+	log.SetLevel(log.DebugLevel)
+
+	utCtx := context.Background()
+	testDB := fmt.Sprintf("/tmp/cairn_ut_%s.db", ulid.Make().String())
+	log.WithField("db", testDB).Debug("Test database")
+
+	persistence := getUnitTestPersistence(utCtx, t, testDB)
+	validate := getUnitTestValidator(t)
+
+	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-limit-parent")
+	objects := []models.StorageObject{}
+	for range 4 {
+		objects = append(objects, defineUnitTestStorageObject(utCtx, t, persistence))
+	}
+
+	// helper: change an artifact's version limit, returning the update error
+	setLimit := func(artifactID string, maxVersions *int) error {
+		return persistence.UseDatabaseInTransaction(
 			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				events, err = dbClient.ListSystemEvents(ctx, db.SystemEventQueryFilter{
-					EventTypes: []models.SystemEventTypeENUM{
-						models.SystemEventTypeArtifactMissingObject,
-					},
-				})
-				return err
-			},
-		))
-		return events
-	}
-
-	// helper: read the artifact back
-	readArtifact := func() models.Artifact {
-		var artifact models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				artifact, err = dbClient.GetArtifact(ctx, artifact0.ID)
-				return err
-			},
-		))
-		return artifact
-	}
-
-	assert.Equal(models.ArtifactStateRecorded, readArtifact().State)
-	assert.Empty(missingEvents())
-
-	// Case 0: quarantine the artifact. This is a data-loss signal, not routine garbage, so the
-	// row is preserved as evidence rather than removed (DESIGN §8.2.1).
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.MarkArtifactMissingObject(ctx, artifact0.ID)
-		},
-	))
-
-	{
-		readBack := readArtifact()
-		assert.Equal(models.ArtifactStateMissingObject, readBack.State)
-		// only the state moved - the metadata survives as the record of what was lost, and the
-		// key which resolved to nothing is still on the row
-		assert.Equal(artifact0.ID, readBack.ID)
-		assert.Equal(artifact0.Name, readBack.Name)
-		assert.Equal(originalKey, readBack.ObjectKey)
-		assert.Equal("text/plain", readBack.MIMEType)
-		assert.Equal(int64(512), readBack.Size)
-	}
-
-	// Case 1: the event preserves the key which resolved to no object, as evidence
-	{
-		events := missingEvents()
-		assert.Len(events, 1)
-		parsed, err := events[0].ParseMetadata(validate)
-		assert.Nil(err)
-		meta, ok := parsed.(models.SystemEventArtifactMissingObject)
-		assert.True(ok, "expected SystemEventArtifactMissingObject, got %T", parsed)
-		assert.Equal(workspace.ID, meta.WorkspaceID)
-		assert.Equal(artifact0.ID, meta.ArtifactID)
-		assert.Equal(artifact0.Name, meta.ArtifactName)
-		assert.Equal(originalKey, meta.ObjectKey)
-	}
-
-	// Case 2: quarantining an already quarantined artifact is permitted - it is how the object
-	// reconciliation re-affirms what it observed in the store (DESIGN §8.2.1) - and is recorded
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.MarkArtifactMissingObject(ctx, artifact0.ID)
-		},
-	))
-	assert.Equal(models.ArtifactStateMissingObject, readArtifact().State)
-	assert.Len(missingEvents(), 2)
-
-	// Case 3: a quarantined artifact is still renameable and describable - the row is live
-	// metadata awaiting an operator's decision, not a tombstone
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.UpdateArtifactName(ctx, artifact0.ID, "unit-test-quarantined-renamed")
-		},
-	))
-	{
-		readBack := readArtifact()
-		assert.Equal("unit-test-quarantined-renamed", readBack.Name)
-		// the rename did not disturb the quarantine
-		assert.Equal(models.ArtifactStateMissingObject, readBack.State)
-	}
-
-	// Case 4: quarantining an unknown artifact surfaces a NotFoundError and records nothing
-	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.MarkArtifactMissingObject(ctx, ulid.Make().String())
+				return dbClient.UpdateArtifactVersionLimit(ctx, artifactID, maxVersions)
 			},
 		)
-		assert.NotNil(err)
-		var notFound goutils.NotFoundError
-		assert.True(errors.As(err, &notFound), "expected NotFoundError, got %T", err)
-		assert.Len(missingEvents(), 2)
+	}
+	// helper: list the pruned version IDs recorded for an artifact, one list per prune
+	pruneEvents := func(artifactID string) [][]string {
+		prunes := [][]string{}
+		for _, event := range listUnitTestSystemEvents(
+			utCtx, t, persistence, models.SystemEventTypePruneArtifactVersions,
+		) {
+			meta := parseUnitTestEvent[models.SystemEventPruneArtifactVersions](t, validate, event)
+			if meta.ArtifactID == artifactID {
+				prunes = append(prunes, meta.VersionIDs)
+			}
+		}
+		return prunes
+	}
+	// helper: list the recorded limit changes of an artifact
+	limitEvents := func(artifactID string) []models.SystemEventUpdateArtifactVersionLimit {
+		changes := []models.SystemEventUpdateArtifactVersionLimit{}
+		for _, event := range listUnitTestSystemEvents(
+			utCtx, t, persistence, models.SystemEventTypeUpdateArtifactVersionLimit,
+		) {
+			meta := parseUnitTestEvent[models.SystemEventUpdateArtifactVersionLimit](
+				t, validate, event,
+			)
+			if meta.ArtifactID == artifactID {
+				changes = append(changes, meta)
+			}
+		}
+		return changes
+	}
+	// helper: update an artifact onto an object and return its new HEAD
+	update := func(artifactID string, objectID string) string {
+		assert.Nil(updateUnitTestArtifactObject(utCtx, persistence, artifactID, objectID, nil))
+		return readUnitTestArtifact(utCtx, t, persistence, artifactID).CurrentVersionID
 	}
 
-	// Case 5: quarantining one artifact leaves its siblings alone
-	{
-		var sibling models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				sibling, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-					WorkspaceID: workspace.ID,
-					Name:        "unit-test-missing-object-sibling",
-					ObjectKey:   unitTestObjectKey(workspace.ID),
-					MIMEType:    "text/plain",
-					Size:        8,
-				})
-				return err
-			},
-		))
+	// Case 0: a limit set at creation prunes the oldest versions as updates add more
+	limited := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID,
+		Name:        "unit-test-limited-artifact",
+		ObjectID:    objects[0].ID,
+		MaxVersions: intPtrOf(2),
+	})
+	limitedV0 := limited.CurrentVersionID
+	limitedV1 := update(limited.ID, objects[1].ID)
+	assert.Equal(
+		[]string{limitedV0, limitedV1}, unitTestVersionsOf(utCtx, t, persistence, limited.ID),
+	)
+	assert.Empty(pruneEvents(limited.ID))
 
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				readBack, err := dbClient.GetArtifact(ctx, sibling.ID)
-				if err != nil {
-					return err
-				}
-				assert.Equal(models.ArtifactStateRecorded, readBack.State)
-				return nil
-			},
-		))
-		assert.Len(missingEvents(), 2)
+	limitedV2 := update(limited.ID, objects[2].ID)
+	assert.Equal(
+		[]string{limitedV1, limitedV2}, unitTestVersionsOf(utCtx, t, persistence, limited.ID),
+	)
+	assert.Equal([][]string{{limitedV0}}, pruneEvents(limited.ID))
+
+	// the pruned version's object stays, for the reaper
+	assert.Equal(
+		[]string{objects[0].ID},
+		listUnitTestStorageObjectIDs(
+			utCtx, t, persistence, db.StorageObjectQueryFilter{TargetIDs: []string{objects[0].ID}},
+		),
+	)
+
+	// Case 1: no limit keeps every version
+	unlimited := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID, Name: "unit-test-unlimited-artifact", ObjectID: objects[0].ID,
+	})
+	unlimitedV0 := unlimited.CurrentVersionID
+	unlimitedV1 := update(unlimited.ID, objects[1].ID)
+	unlimitedV2 := update(unlimited.ID, objects[2].ID)
+	unlimitedV3 := update(unlimited.ID, objects[3].ID)
+	assert.Equal(
+		[]string{unlimitedV0, unlimitedV1, unlimitedV2, unlimitedV3},
+		unitTestVersionsOf(utCtx, t, persistence, unlimited.ID),
+	)
+	assert.Empty(pruneEvents(unlimited.ID))
+
+	// Case 2: raising the limit prunes nothing, and records the change
+	assert.Nil(setLimit(unlimited.ID, intPtrOf(10)))
+	assert.Len(unitTestVersionsOf(utCtx, t, persistence, unlimited.ID), 4)
+	{
+		changes := limitEvents(unlimited.ID)
+		assert.Len(changes, 1)
+		assert.Nil(changes[0].OldMaxVersions)
+		if assert.NotNil(changes[0].NewMaxVersions) {
+			assert.Equal(10, *changes[0].NewMaxVersions)
+		}
+	}
+
+	// Case 3: setting the same limit again changes nothing and records nothing
+	assert.Nil(setLimit(unlimited.ID, intPtrOf(10)))
+	assert.Len(limitEvents(unlimited.ID), 1)
+
+	// Case 4: with HEAD moved back to the oldest version, lowering the limit prunes at once,
+	// oldest first, but never HEAD
+	assert.Nil(moveUnitTestArtifactHead(utCtx, persistence, unlimited.ID, unlimitedV0, nil))
+	assert.Nil(setLimit(unlimited.ID, intPtrOf(2)))
+	assert.Equal(
+		[]string{unlimitedV0, unlimitedV3}, unitTestVersionsOf(utCtx, t, persistence, unlimited.ID),
+	)
+	assert.Equal(
+		unlimitedV0, readUnitTestArtifact(utCtx, t, persistence, unlimited.ID).CurrentVersionID,
+	)
+	assert.Equal([][]string{{unlimitedV1, unlimitedV2}}, pruneEvents(unlimited.ID))
+	{
+		changes := limitEvents(unlimited.ID)
+		assert.Len(changes, 2)
+		if assert.NotNil(changes[1].OldMaxVersions) && assert.NotNil(changes[1].NewMaxVersions) {
+			assert.Equal(10, *changes[1].OldMaxVersions)
+			assert.Equal(2, *changes[1].NewMaxVersions)
+		}
+	}
+
+	// Case 5: a limit of 1 keeps only HEAD, so a version defined next to HEAD is pruned at once
+	assert.Nil(setLimit(unlimited.ID, intPtrOf(1)))
+	assert.Equal([]string{unlimitedV0}, unitTestVersionsOf(utCtx, t, persistence, unlimited.ID))
+	extra := defineUnitTestArtifactVersion(utCtx, t, persistence, unlimited.ID, objects[1].ID)
+	assert.Equal([]string{unlimitedV0}, unitTestVersionsOf(utCtx, t, persistence, unlimited.ID))
+	assert.Equal(
+		[][]string{{unlimitedV1, unlimitedV2}, {unlimitedV3}, {extra.ID}},
+		pruneEvents(unlimited.ID),
+	)
+
+	// Case 6: clearing the limit prunes nothing, and records the change
+	assert.Nil(setLimit(unlimited.ID, nil))
+	assert.Nil(readUnitTestArtifact(utCtx, t, persistence, unlimited.ID).MaxVersions)
+	{
+		changes := limitEvents(unlimited.ID)
+		assert.Len(changes, 4)
+		assert.Nil(changes[3].NewMaxVersions)
+	}
+	assert.Len(pruneEvents(unlimited.ID), 3)
+
+	// Case 7: a limit below 1 is a ValidationError, and an unknown artifact a NotFoundError
+	{
+		err := setLimit(unlimited.ID, intPtrOf(0))
+		assert.NotNil(err)
+		assertUnitTestErrorType[goutils.ValidationError](t, err, "zero limit")
+		assert.Nil(readUnitTestArtifact(utCtx, t, persistence, unlimited.ID).MaxVersions)
+
+		err = setLimit(ulid.Make().String(), intPtrOf(3))
+		assert.NotNil(err)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, "unknown artifact")
 	}
 }
 
@@ -1251,51 +1171,36 @@ func TestArtifactDeleteArtifact(t *testing.T) {
 	persistence := getUnitTestPersistence(utCtx, t, testDB)
 	validate := getUnitTestValidator(t)
 
-	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-delete-artifact-parent")
+	workspace := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-delete-parent")
+	object0 := defineUnitTestStorageObject(utCtx, t, persistence)
+	object1 := defineUnitTestStorageObject(utCtx, t, persistence)
+	artifact0 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID, Name: "unit-test-deleted-artifact", ObjectID: object0.ID,
+	})
+	assert.Nil(updateUnitTestArtifactObject(utCtx, persistence, artifact0.ID, object1.ID, nil))
+	versions0 := unitTestVersionsOf(utCtx, t, persistence, artifact0.ID)
+	assert.Len(versions0, 2)
+	artifact1 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace.ID, Name: "unit-test-kept-artifact", ObjectID: object0.ID,
+	})
 
-	// helper: define an artifact under the parent workspace
-	defineArtifact := func(name string) models.Artifact {
-		var artifact models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
+	// helper: delete an artifact, returning the delete error
+	deleteArtifact := func(artifactID string) error {
+		return persistence.UseDatabaseInTransaction(
 			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				artifact, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-					WorkspaceID: workspace.ID,
-					Name:        name,
-					ObjectKey:   unitTestObjectKey(workspace.ID),
-					MIMEType:    "text/plain",
-					Size:        64,
-				})
-				return err
+				return dbClient.DeleteArtifact(ctx, artifactID)
 			},
-		))
-		return artifact
+		)
 	}
-
 	// helper: list the recorded artifact delete events
 	deleteEvents := func() []models.SystemEventAudit {
-		var events []models.SystemEventAudit
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				events, err = dbClient.ListSystemEvents(ctx, db.SystemEventQueryFilter{
-					EventTypes: []models.SystemEventTypeENUM{models.SystemEventTypeDeleteArtifact},
-				})
-				return err
-			},
-		))
-		return events
+		return listUnitTestSystemEvents(
+			utCtx, t, persistence, models.SystemEventTypeDeleteArtifact,
+		)
 	}
 
-	// Case 0: delete a RECORDED artifact
-	artifact0 := defineArtifact("unit-test-delete-recorded")
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.DeleteArtifact(ctx, artifact0.ID)
-		},
-	))
-
-	// the entry is gone
+	// Case 0: delete an artifact. Its versions go with it.
+	assert.Nil(deleteArtifact(artifact0.ID))
 	{
 		err := persistence.UseDatabaseInTransaction(
 			utCtx, func(ctx context.Context, dbClient db.Database) error {
@@ -1304,103 +1209,39 @@ func TestArtifactDeleteArtifact(t *testing.T) {
 			},
 		)
 		assert.NotNil(err)
-		var notFound goutils.NotFoundError
-		assert.True(errors.As(err, &notFound), "expected NotFoundError, got %T", err)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, "deleted artifact")
+	}
+	for _, versionID := range versions0 {
+		_, err := getUnitTestArtifactVersion(utCtx, persistence, versionID)
+		assertUnitTestErrorType[goutils.NotFoundError](t, err, "deleted artifact's version")
 	}
 
-	// Case 1: the delete event outlives the deleted row, and preserves the object key. No
-	// object-store interaction happens here - the object is left for the reaping GC
-	// (DESIGN §4.1, §8.2.1), so this event is the record of what it was.
+	// Case 1: the other artifact, its version, and the storage objects all stay
+	assert.Equal(
+		[]string{artifact1.CurrentVersionID},
+		unitTestVersionsOf(utCtx, t, persistence, artifact1.ID),
+	)
+	assert.Equal(
+		[]string{object0.ID, object1.ID},
+		listUnitTestStorageObjectIDs(utCtx, t, persistence, db.StorageObjectQueryFilter{}),
+	)
+
+	// Case 2: the delete event lists the deleted versions
 	{
 		events := deleteEvents()
 		assert.Len(events, 1)
-		parsed, err := events[0].ParseMetadata(validate)
-		assert.Nil(err)
-		meta, ok := parsed.(models.SystemEventDeleteArtifact)
-		assert.True(ok, "expected SystemEventDeleteArtifact, got %T", parsed)
+		meta := parseUnitTestEvent[models.SystemEventDeleteArtifact](t, validate, events[0])
 		assert.Equal(workspace.ID, meta.WorkspaceID)
 		assert.Equal(artifact0.ID, meta.ArtifactID)
 		assert.Equal(artifact0.Name, meta.ArtifactName)
-		assert.Equal(artifact0.ObjectKey, meta.ObjectKey)
+		assert.Equal(versions0, meta.VersionIDs)
+		assert.Empty(meta.ObjectKey)
 	}
 
-	// Case 2: the delete is idempotent - deleting an already deleted entry is a no-op, and
-	// records nothing, since nothing was deleted the second time
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.DeleteArtifact(ctx, artifact0.ID)
-		},
-	))
+	// Case 3: the delete is idempotent, and deleting an unknown artifact does nothing
+	assert.Nil(deleteArtifact(artifact0.ID))
+	assert.Nil(deleteArtifact(ulid.Make().String()))
 	assert.Len(deleteEvents(), 1)
-
-	// Case 3: deleting an artifact which never existed is likewise a silent no-op, not a
-	// NotFoundError
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.DeleteArtifact(ctx, ulid.Make().String())
-		},
-	))
-	assert.Len(deleteEvents(), 1)
-
-	// Case 4: a quarantined artifact deletes too - this is the operator's disposal path for an
-	// artifact whose object went missing (DESIGN §8.2.1)
-	artifact4 := defineArtifact("unit-test-delete-quarantined")
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.MarkArtifactMissingObject(ctx, artifact4.ID)
-		},
-	))
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.DeleteArtifact(ctx, artifact4.ID)
-		},
-	))
-	{
-		events := deleteEvents()
-		assert.Len(events, 2)
-		parsed, err := events[1].ParseMetadata(validate)
-		assert.Nil(err)
-		meta, ok := parsed.(models.SystemEventDeleteArtifact)
-		assert.True(ok, "expected SystemEventDeleteArtifact, got %T", parsed)
-		assert.Equal(artifact4.ID, meta.ArtifactID)
-		// the quarantined row's key is preserved, even though it resolved to no object
-		assert.Equal(artifact4.ObjectKey, meta.ObjectKey)
-	}
-
-	// Case 5: the name of a deleted artifact is free to be reused within the workspace
-	artifact5 := defineArtifact("unit-test-delete-recorded")
-	assert.NotEqual(artifact0.ID, artifact5.ID)
-
-	// Case 6: deleting one artifact leaves its siblings, and its parent workspace, alone
-	{
-		sibling := defineArtifact("unit-test-delete-sibling")
-
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.DeleteArtifact(ctx, artifact5.ID)
-			},
-		))
-
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				readBack, err := dbClient.GetArtifact(ctx, sibling.ID)
-				if err != nil {
-					return err
-				}
-				assert.Equal(sibling.ObjectKey, readBack.ObjectKey)
-
-				// the parent workspace is untouched - deleting an artifact never reaches upward
-				parent, err := dbClient.GetWorkspace(ctx, workspace.ID)
-				if err != nil {
-					return err
-				}
-				assert.Equal(workspace.Name, parent.Name)
-				assert.Equal(workspace.VolumeName, parent.VolumeName)
-				return nil
-			},
-		))
-		assert.Len(deleteEvents(), 3)
-	}
 }
 
 func TestArtifactListArtifacts(t *testing.T) {
@@ -1413,462 +1254,227 @@ func TestArtifactListArtifacts(t *testing.T) {
 
 	persistence := getUnitTestPersistence(utCtx, t, testDB)
 
-	// Two parent workspaces, so the workspace scoping is actually exercised rather than being
-	// trivially satisfied by a single-tenant fixture.
-	workspaceA := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-list-parent-alpha")
-	workspaceB := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-list-parent-bravo")
-
-	// helper: run a listing and return it
-	listArtifacts := func(filters db.ArtifactQueryFilter) []models.Artifact {
-		var artifacts []models.Artifact
+	// helper: list artifacts, returning their IDs in listing order
+	list := func(filters db.ArtifactQueryFilter) []string {
+		ids := []string{}
+		assert.Nil(persistence.UseDatabaseInTransaction(
+			utCtx, func(ctx context.Context, dbClient db.Database) error {
+				artifacts, err := dbClient.ListArtifacts(ctx, filters)
+				if err != nil {
+					return err
+				}
+				for _, artifact := range artifacts {
+					ids = append(ids, artifact.ID)
+				}
+				return nil
+			},
+		))
+		return ids
+	}
+	// helper: list artifacts with their HEADs
+	listWithHead := func(filters db.ArtifactQueryFilter) []models.ArtifactWithHead {
+		var artifacts []models.ArtifactWithHead
 		assert.Nil(persistence.UseDatabaseInTransaction(
 			utCtx, func(ctx context.Context, dbClient db.Database) error {
 				var err error
-				artifacts, err = dbClient.ListArtifacts(ctx, filters)
+				artifacts, err = dbClient.ListArtifactsWithHead(ctx, filters)
 				return err
 			},
 		))
 		return artifacts
 	}
-
-	// helper: collect the IDs of a listing, for order-insensitive comparison
-	idsOf := func(artifacts []models.Artifact) []string {
+	// helper: list one workspace's artifacts, returning their IDs in listing order
+	listOf := func(workspaceID string, filters db.ArtifactQueryFilter) []string {
 		ids := []string{}
-		for _, artifact := range artifacts {
-			ids = append(ids, artifact.ID)
-		}
+		assert.Nil(persistence.UseDatabaseInTransaction(
+			utCtx, func(ctx context.Context, dbClient db.Database) error {
+				artifacts, err := dbClient.ListWorkspaceArtifacts(ctx, workspaceID, filters)
+				if err != nil {
+					return err
+				}
+				for _, artifact := range artifacts {
+					ids = append(ids, artifact.ID)
+				}
+				return nil
+			},
+		))
 		return ids
 	}
+	page := func(limit, offset int) db.CommonListEntryQueryFilter {
+		return db.CommonListEntryQueryFilter{Limit: &limit, Offset: &offset}
+	}
 
-	// helper: define an artifact under a given workspace
-	defineArtifact := func(workspaceID, name string) models.Artifact {
-		var artifact models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				artifact, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-					WorkspaceID: workspaceID,
-					Name:        name,
-					ObjectKey:   unitTestObjectKey(workspaceID),
-					MIMEType:    "text/plain",
-					Size:        32,
-				})
+	// Case 0: nothing to list yet
+	assert.Empty(list(db.ArtifactQueryFilter{}))
+	assert.Empty(listWithHead(db.ArtifactQueryFilter{}))
+
+	workspace0 := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-list-parent-0")
+	workspace1 := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-list-parent-1")
+	objectA := defineUnitTestStorageObject(utCtx, t, persistence)
+	objectB := defineUnitTestStorageObject(utCtx, t, persistence)
+	objectC := defineUnitTestStorageObject(utCtx, t, persistence)
+	objectD := defineUnitTestStorageObject(utCtx, t, persistence)
+
+	artifact0 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace0.ID, Name: "unit-test-list-artifact-0", ObjectID: objectA.ID,
+	})
+	artifact1 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace0.ID, Name: "unit-test-list-artifact-1", ObjectID: objectB.ID,
+	})
+	artifact2 := defineUnitTestArtifactWith(utCtx, t, persistence, db.NewArtifactParameter{
+		WorkspaceID: workspace1.ID, Name: "unit-test-list-artifact-0", ObjectID: objectC.ID,
+	})
+	all := []string{artifact0.ID, artifact1.ID, artifact2.ID}
+
+	// Case 1: no filter lists everything, oldest first
+	assert.Equal(all, list(db.ArtifactQueryFilter{}))
+
+	// Case 2: each filter, and the filters combined
+	assert.Equal(
+		[]string{artifact0.ID, artifact1.ID},
+		list(db.ArtifactQueryFilter{WorkspaceID: &workspace0.ID}),
+	)
+	assert.Equal(
+		[]string{artifact0.ID, artifact2.ID},
+		list(db.ArtifactQueryFilter{TargetIDs: []string{artifact2.ID, artifact0.ID}}),
+	)
+	assert.Equal(
+		[]string{artifact0.ID, artifact2.ID},
+		list(db.ArtifactQueryFilter{TargetNames: []string{"unit-test-list-artifact-0"}}),
+	)
+	assert.Equal(
+		[]string{artifact2.ID},
+		list(db.ArtifactQueryFilter{
+			WorkspaceID: &workspace1.ID, TargetNames: []string{"unit-test-list-artifact-0"},
+		}),
+	)
+
+	// Case 3: limit and offset
+	assert.Equal(
+		[]string{artifact1.ID, artifact2.ID},
+		list(db.ArtifactQueryFilter{CommonListEntryQueryFilter: page(2, 1)}),
+	)
+
+	// Case 4: an invalid limit or offset is a ValidationError, for both listings
+	for name, filters := range map[string]db.ArtifactQueryFilter{
+		"zero limit":      {CommonListEntryQueryFilter: page(0, 0)},
+		"negative offset": {CommonListEntryQueryFilter: page(1, -1)},
+	} {
+		for listing, run := range map[string]func(ctx context.Context, dbClient db.Database) error{
+			"plain": func(ctx context.Context, dbClient db.Database) error {
+				_, err := dbClient.ListArtifacts(ctx, filters)
 				return err
 			},
-		))
-		return artifact
-	}
-
-	// Case 0: an empty store lists nothing - and returns an empty slice, not nil
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{})
-		assert.NotNil(listing)
-		assert.Empty(listing)
-	}
-
-	// Define the fixture in a fixed sequence, so `created_at` / ULID ordering is the order
-	// defined here. `one` and `three` share a name across the two workspaces, which is legal
-	// since artifact names are unique only WITHIN a workspace.
-	one := defineArtifact(workspaceA.ID, "unit-test-list-one")
-	two := defineArtifact(workspaceA.ID, "unit-test-list-two")
-	three := defineArtifact(workspaceB.ID, "unit-test-list-one")
-	four := defineArtifact(workspaceB.ID, "unit-test-list-four")
-	all := []models.Artifact{one, two, three, four}
-
-	// `two` and `four` are quarantined, so both artifact states are represented in each of the
-	// two workspaces.
-	for _, artifact := range []models.Artifact{two, four} {
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.MarkArtifactMissingObject(ctx, artifact.ID)
-			},
-		))
-	}
-
-	// Case 1: no filter lists everything, across every workspace, in creation order
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{})
-		assert.Len(listing, 4)
-		assert.Equal(idsOf(all), idsOf(listing))
-	}
-
-	// Case 2: WorkspaceID alone scopes the listing to one parent
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{WorkspaceID: &workspaceA.ID})
-		assert.Len(listing, 2)
-		assert.ElementsMatch([]string{one.ID, two.ID}, idsOf(listing))
-
-		listing = listArtifacts(db.ArtifactQueryFilter{WorkspaceID: &workspaceB.ID})
-		assert.Len(listing, 2)
-		assert.ElementsMatch([]string{three.ID, four.ID}, idsOf(listing))
-
-		// a workspace with no artifacts lists nothing rather than erroring
-		empty := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-list-parent-empty")
-		assert.Empty(listArtifacts(db.ArtifactQueryFilter{WorkspaceID: &empty.ID}))
-	}
-
-	// Case 3: TargetIDs alone
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{
-			TargetIDs: []string{one.ID, four.ID},
-		})
-		assert.Len(listing, 2)
-		assert.ElementsMatch([]string{one.ID, four.ID}, idsOf(listing))
-
-		// an ID matching nothing yields an empty listing rather than an error
-		assert.Empty(listArtifacts(db.ArtifactQueryFilter{
-			TargetIDs: []string{ulid.Make().String()},
-		}))
-	}
-
-	// Case 4: TargetNames alone. The shared name spans both workspaces, so an unscoped name
-	// listing returns an entry from each.
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{
-			TargetNames: []string{"unit-test-list-one"},
-		})
-		assert.Len(listing, 2)
-		assert.ElementsMatch([]string{one.ID, three.ID}, idsOf(listing))
-
-		listing = listArtifacts(db.ArtifactQueryFilter{
-			TargetNames: []string{"unit-test-list-two", "unit-test-list-four"},
-		})
-		assert.Len(listing, 2)
-		assert.ElementsMatch([]string{two.ID, four.ID}, idsOf(listing))
-	}
-
-	// Case 5: ArtifactStates alone, each state in turn. The filter is a listing option rather
-	// than a hardcoded default - leaving it empty returns every state, and the API layer is
-	// what defaults it to RECORDED (DESIGN §7.1).
-	{
-		recorded := listArtifacts(db.ArtifactQueryFilter{
-			ArtifactStates: []models.ArtifactStateENUM{models.ArtifactStateRecorded},
-		})
-		assert.Len(recorded, 2)
-		assert.ElementsMatch([]string{one.ID, three.ID}, idsOf(recorded))
-
-		missing := listArtifacts(db.ArtifactQueryFilter{
-			ArtifactStates: []models.ArtifactStateENUM{models.ArtifactStateMissingObject},
-		})
-		assert.Len(missing, 2)
-		assert.ElementsMatch([]string{two.ID, four.ID}, idsOf(missing))
-
-		// both states named is equivalent to no state filter at all
-		assert.Len(listArtifacts(db.ArtifactQueryFilter{
-			ArtifactStates: []models.ArtifactStateENUM{
-				models.ArtifactStateRecorded, models.ArtifactStateMissingObject,
-			},
-		}), 4)
-	}
-
-	// Case 6: an unrecognized artifact state is rejected by the `artifact_state` macro
-	{
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				_, err := dbClient.ListArtifacts(ctx, db.ArtifactQueryFilter{
-					ArtifactStates: []models.ArtifactStateENUM{"NOT_A_STATE"},
-				})
+			"with HEAD": func(ctx context.Context, dbClient db.Database) error {
+				_, err := dbClient.ListArtifactsWithHead(ctx, filters)
 				return err
 			},
-		)
-		assert.NotNil(err)
-		var validationError goutils.ValidationError
-		assert.True(errors.As(err, &validationError), "expected ValidationError, got %T", err)
-	}
-
-	// Case 7: ObjectKeys alone - the hook backing the object-reaping GC's "which of these keys
-	// still has a backing row" question (DESIGN §8.3.1)
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{
-			ObjectKeys: []string{one.ObjectKey, three.ObjectKey},
-		})
-		assert.Len(listing, 2)
-		assert.ElementsMatch([]string{one.ID, three.ID}, idsOf(listing))
-
-		// a key with no backing row - exactly what the reaper is looking for - lists nothing
-		assert.Empty(listArtifacts(db.ArtifactQueryFilter{
-			ObjectKeys: []string{unitTestObjectKey(workspaceA.ID)},
-		}))
-	}
-
-	// Case 8: WorkspaceID paired with ArtifactStates - the conditions intersect
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{
-			WorkspaceID:    &workspaceA.ID,
-			ArtifactStates: []models.ArtifactStateENUM{models.ArtifactStateMissingObject},
-		})
-		assert.Len(listing, 1)
-		assert.Equal(two.ID, listing[0].ID)
-
-		// the same workspace narrowed to the other state picks its sibling
-		listing = listArtifacts(db.ArtifactQueryFilter{
-			WorkspaceID:    &workspaceA.ID,
-			ArtifactStates: []models.ArtifactStateENUM{models.ArtifactStateRecorded},
-		})
-		assert.Len(listing, 1)
-		assert.Equal(one.ID, listing[0].ID)
-	}
-
-	// Case 9: WorkspaceID paired with TargetNames - this is how the shared name is
-	// disambiguated back to a single entry
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{
-			WorkspaceID: &workspaceA.ID,
-			TargetNames: []string{"unit-test-list-one"},
-		})
-		assert.Len(listing, 1)
-		assert.Equal(one.ID, listing[0].ID)
-
-		listing = listArtifacts(db.ArtifactQueryFilter{
-			WorkspaceID: &workspaceB.ID,
-			TargetNames: []string{"unit-test-list-one"},
-		})
-		assert.Len(listing, 1)
-		assert.Equal(three.ID, listing[0].ID)
-
-		// a name which exists, but not in the named workspace, drops out entirely
-		assert.Empty(listArtifacts(db.ArtifactQueryFilter{
-			WorkspaceID: &workspaceA.ID,
-			TargetNames: []string{"unit-test-list-four"},
-		}))
-	}
-
-	// Case 10: TargetIDs paired with ArtifactStates - an ID whose state does not match the
-	// state filter drops out
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{
-			TargetIDs:      []string{one.ID, two.ID},
-			ArtifactStates: []models.ArtifactStateENUM{models.ArtifactStateRecorded},
-		})
-		assert.Len(listing, 1)
-		assert.Equal(one.ID, listing[0].ID)
-
-		assert.Empty(listArtifacts(db.ArtifactQueryFilter{
-			TargetIDs:      []string{two.ID},
-			ArtifactStates: []models.ArtifactStateENUM{models.ArtifactStateRecorded},
-		}))
-	}
-
-	// Case 11: WorkspaceID paired with ObjectKeys - a key belonging to the other workspace
-	// matches neither condition
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{
-			WorkspaceID: &workspaceA.ID,
-			ObjectKeys:  []string{one.ObjectKey, three.ObjectKey},
-		})
-		assert.Len(listing, 1)
-		assert.Equal(one.ID, listing[0].ID)
-	}
-
-	// Case 12: TargetIDs paired with TargetNames - both conditions must hold, so an ID and a
-	// name belonging to different entries match neither
-	{
-		listing := listArtifacts(db.ArtifactQueryFilter{
-			TargetIDs:   []string{one.ID},
-			TargetNames: []string{one.Name},
-		})
-		assert.Len(listing, 1)
-		assert.Equal(one.ID, listing[0].ID)
-
-		assert.Empty(listArtifacts(db.ArtifactQueryFilter{
-			TargetIDs:   []string{one.ID},
-			TargetNames: []string{two.Name},
-		}))
-	}
-
-	// Case 13: pagination walks the full listing in creation order without gaps or repeats
-	{
-		limit := 3
-		firstPage := listArtifacts(db.ArtifactQueryFilter{
-			CommonListEntryQueryFilter: db.CommonListEntryQueryFilter{Limit: &limit},
-		})
-		assert.Len(firstPage, 3)
-		assert.Equal(idsOf(all[:3]), idsOf(firstPage))
-
-		offset := 3
-		secondPage := listArtifacts(db.ArtifactQueryFilter{
-			CommonListEntryQueryFilter: db.CommonListEntryQueryFilter{
-				Limit: &limit, Offset: &offset,
-			},
-		})
-		assert.Len(secondPage, 1)
-		assert.Equal(idsOf(all[3:]), idsOf(secondPage))
-
-		// walking past the end is empty, not an error
-		offset = 4
-		assert.Empty(listArtifacts(db.ArtifactQueryFilter{
-			CommonListEntryQueryFilter: db.CommonListEntryQueryFilter{
-				Limit: &limit, Offset: &offset,
-			},
-		}))
-	}
-
-	// Case 14: pagination composes with the other filters, paging the filtered set
-	{
-		limit := 1
-		offset := 1
-		listing := listArtifacts(db.ArtifactQueryFilter{
-			CommonListEntryQueryFilter: db.CommonListEntryQueryFilter{
-				Limit: &limit, Offset: &offset,
-			},
-			ArtifactStates: []models.ArtifactStateENUM{models.ArtifactStateRecorded},
-		})
-		assert.Len(listing, 1)
-		// the RECORDED set is `one` then `three`, so offset 1 is `three`
-		assert.Equal(three.ID, listing[0].ID)
-	}
-
-	// Case 15: the pagination bounds are validated
-	{
-		badLimit := 0
-		err := persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				_, err := dbClient.ListArtifacts(ctx, db.ArtifactQueryFilter{
-					CommonListEntryQueryFilter: db.CommonListEntryQueryFilter{Limit: &badLimit},
-				})
-				return err
-			},
-		)
-		assert.NotNil(err)
-		var validationError goutils.ValidationError
-		assert.True(errors.As(err, &validationError), "expected ValidationError, got %T", err)
-
-		badOffset := -1
-		err = persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				_, err := dbClient.ListArtifacts(ctx, db.ArtifactQueryFilter{
-					CommonListEntryQueryFilter: db.CommonListEntryQueryFilter{Offset: &badOffset},
-				})
-				return err
-			},
-		)
-		assert.NotNil(err)
-		assert.True(errors.As(err, &validationError), "expected ValidationError, got %T", err)
-	}
-
-	// Case 16: a deleted artifact drops out of the listing
-	{
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				return dbClient.DeleteArtifact(ctx, two.ID)
-			},
-		))
-		listing := listArtifacts(db.ArtifactQueryFilter{})
-		assert.Len(listing, 3)
-		assert.NotContains(idsOf(listing), two.ID)
-	}
-
-	// Case 17: listing records no audit event - the only events written were by the fixture
-	{
-		var events []models.SystemEventAudit
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				events, err = dbClient.ListSystemEvents(ctx, db.SystemEventQueryFilter{})
-				return err
-			},
-		))
-		// 3 NEW_WORKSPACE, 4 NEW_ARTIFACT, 2 ARTIFACT_MISSING_OBJECT, 1 DELETE_ARTIFACT
-		assert.Len(events, 10)
-	}
-}
-
-func TestArtifactListWorkspaceArtifacts(t *testing.T) {
-	assert := assert.New(t)
-	log.SetLevel(log.DebugLevel)
-
-	utCtx := context.Background()
-	testDB := fmt.Sprintf("/tmp/cairn_ut_%s.db", ulid.Make().String())
-	log.WithField("db", testDB).Debug("Test database")
-
-	persistence := getUnitTestPersistence(utCtx, t, testDB)
-
-	workspaceA := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-ws-list-alpha")
-	workspaceB := defineUnitTestWorkspace(utCtx, t, persistence, "unit-test-ws-list-bravo")
-
-	// helper: define an artifact under a given workspace
-	defineArtifact := func(workspaceID, name string) models.Artifact {
-		var artifact models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				artifact, err = dbClient.DefineNewArtifact(ctx, db.NewArtifactParameter{
-					WorkspaceID: workspaceID,
-					Name:        name,
-					ObjectKey:   unitTestObjectKey(workspaceID),
-					MIMEType:    "text/plain",
-					Size:        32,
-				})
-				return err
-			},
-		))
-		return artifact
-	}
-
-	// helper: run a workspace-scoped listing and return it
-	listWorkspaceArtifacts := func(
-		workspaceID string, filters db.ArtifactQueryFilter,
-	) []models.Artifact {
-		var artifacts []models.Artifact
-		assert.Nil(persistence.UseDatabaseInTransaction(
-			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				var err error
-				artifacts, err = dbClient.ListWorkspaceArtifacts(ctx, workspaceID, filters)
-				return err
-			},
-		))
-		return artifacts
-	}
-
-	// helper: collect the IDs of a listing
-	idsOf := func(artifacts []models.Artifact) []string {
-		ids := []string{}
-		for _, artifact := range artifacts {
-			ids = append(ids, artifact.ID)
+		} {
+			reason := fmt.Sprintf("%s, %s", name, listing)
+			err := persistence.UseDatabaseInTransaction(utCtx, run)
+			assert.NotNil(err, reason)
+			assertUnitTestErrorType[goutils.ValidationError](t, err, reason)
 		}
-		return ids
 	}
 
-	one := defineArtifact(workspaceA.ID, "unit-test-ws-list-one")
-	two := defineArtifact(workspaceA.ID, "unit-test-ws-list-two")
-	three := defineArtifact(workspaceB.ID, "unit-test-ws-list-three")
+	// Case 5: ListWorkspaceArtifacts lists only that workspace, whatever the filter names
+	assert.Equal(
+		[]string{artifact2.ID},
+		listOf(workspace1.ID, db.ArtifactQueryFilter{WorkspaceID: &workspace0.ID}),
+	)
+	assert.Equal(
+		[]string{artifact1.ID},
+		listOf(workspace0.ID, db.ArtifactQueryFilter{CommonListEntryQueryFilter: page(1, 1)}),
+	)
 
-	assert.Nil(persistence.UseDatabaseInTransaction(
-		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			return dbClient.MarkArtifactMissingObject(ctx, two.ID)
+	// Case 6: filter by whether HEAD has its object. Before any loss, every HEAD has one.
+	byHeadObject := func(state models.HeadObjectStateENUM) db.ArtifactQueryFilter {
+		return db.ArtifactQueryFilter{HeadObjectState: state}
+	}
+	assert.Empty(list(byHeadObject(models.HeadObjectStateMissing)))
+	assert.Equal(all, list(byHeadObject(models.HeadObjectStatePresent)))
+	assert.Equal(all, list(byHeadObject(models.HeadObjectStateAny)))
+
+	// Case 7: lose the bytes of a version which is not HEAD, and of a version which is. Only
+	// the artifact whose HEAD lost its object is listed as missing it.
+	assert.Nil(updateUnitTestArtifactObject(utCtx, persistence, artifact0.ID, objectD.ID, nil))
+	for _, objectID := range []string{objectA.ID, objectB.ID} {
+		deleteUnitTestMissingStorageObject(utCtx, t, persistence, objectID)
+	}
+	assert.Equal([]string{artifact1.ID}, list(byHeadObject(models.HeadObjectStateMissing)))
+	assert.Equal(
+		[]string{artifact0.ID, artifact2.ID}, list(byHeadObject(models.HeadObjectStatePresent)),
+	)
+	assert.Equal(all, list(byHeadObject(models.HeadObjectStateAny)))
+	assert.Equal(all, list(db.ArtifactQueryFilter{}))
+	assert.Empty(list(db.ArtifactQueryFilter{
+		HeadObjectState: models.HeadObjectStateMissing, WorkspaceID: &workspace1.ID,
+	}))
+
+	// Case 8: an unknown state is a ValidationError, for both listings
+	for listing, run := range map[string]func(ctx context.Context, dbClient db.Database) error{
+		"plain": func(ctx context.Context, dbClient db.Database) error {
+			_, err := dbClient.ListArtifacts(ctx, byHeadObject("LOST"))
+			return err
 		},
-	))
-
-	// Case 0: the workspace scoping is applied
-	{
-		listing := listWorkspaceArtifacts(workspaceA.ID, db.ArtifactQueryFilter{})
-		assert.Len(listing, 2)
-		assert.Equal([]string{one.ID, two.ID}, idsOf(listing))
-
-		listing = listWorkspaceArtifacts(workspaceB.ID, db.ArtifactQueryFilter{})
-		assert.Len(listing, 1)
-		assert.Equal(three.ID, listing[0].ID)
+		"with HEAD": func(ctx context.Context, dbClient db.Database) error {
+			_, err := dbClient.ListArtifactsWithHead(ctx, byHeadObject("LOST"))
+			return err
+		},
+	} {
+		err := persistence.UseDatabaseInTransaction(utCtx, run)
+		assert.NotNil(err, listing)
+		assertUnitTestErrorType[goutils.ValidationError](t, err, listing)
 	}
 
-	// Case 1: the remaining filters still apply on top of the scoping
+	// Case 9: the listing with HEADs takes the same filters, in the same order, and reports
+	// each HEAD and its object, or no object where it was lost
 	{
-		listing := listWorkspaceArtifacts(workspaceA.ID, db.ArtifactQueryFilter{
-			ArtifactStates: []models.ArtifactStateENUM{models.ArtifactStateRecorded},
+		artifacts := listWithHead(db.ArtifactQueryFilter{})
+		ids := []string{}
+		for _, artifact := range artifacts {
+			ids = append(ids, artifact.ID)
+		}
+		assert.Equal(all, ids)
+
+		expectedObjects := map[string]*string{
+			artifact0.ID: &objectD.ID,
+			artifact1.ID: nil,
+			artifact2.ID: &objectC.ID,
+		}
+		for _, artifact := range artifacts {
+			current := readUnitTestArtifact(utCtx, t, persistence, artifact.ID)
+			assert.Equal(current.CurrentVersionID, artifact.Head.ID)
+			assert.Equal(current.Revision, artifact.Revision)
+			expected := expectedObjects[artifact.ID]
+			if expected == nil {
+				assert.Nil(artifact.Head.ObjectID, "artifact %s HEAD", artifact.ID)
+				assert.Nil(artifact.HeadObject, "artifact %s HEAD object", artifact.ID)
+			} else if assert.NotNil(artifact.HeadObject, "artifact %s HEAD object", artifact.ID) {
+				assert.Equal(*expected, artifact.HeadObject.ID)
+			}
+		}
+
+		missing := listWithHead(byHeadObject(models.HeadObjectStateMissing))
+		if assert.Len(missing, 1) {
+			assert.Equal(artifact1.ID, missing[0].ID)
+			assert.Equal(models.HeadObjectStateMissing, missing[0].HeadObjectState())
+		}
+
+		present := listWithHead(byHeadObject(models.HeadObjectStatePresent))
+		if assert.Len(present, 2) {
+			assert.Equal(artifact0.ID, present[0].ID)
+			assert.Equal(artifact2.ID, present[1].ID)
+			for _, artifact := range present {
+				assert.Equal(models.HeadObjectStatePresent, artifact.HeadObjectState())
+			}
+		}
+
+		paged := listWithHead(db.ArtifactQueryFilter{
+			WorkspaceID: &workspace0.ID, CommonListEntryQueryFilter: page(1, 1),
 		})
-		assert.Len(listing, 1)
-		assert.Equal(one.ID, listing[0].ID)
+		if assert.Len(paged, 1) {
+			assert.Equal(artifact1.ID, paged[0].ID)
+		}
 	}
-
-	// Case 2: the workspace argument overrides any WorkspaceID already on the filter, so a
-	// caller can't reach outside the workspace it named
-	{
-		listing := listWorkspaceArtifacts(workspaceA.ID, db.ArtifactQueryFilter{
-			WorkspaceID: &workspaceB.ID,
-		})
-		assert.Len(listing, 2)
-		assert.ElementsMatch([]string{one.ID, two.ID}, idsOf(listing))
-	}
-
-	// Case 3: an unknown workspace lists nothing rather than erroring
-	assert.Empty(listWorkspaceArtifacts(uuid.NewString(), db.ArtifactQueryFilter{}))
 }

@@ -11,17 +11,18 @@ import (
 )
 
 // ======================================================================================
-// Artifact Metadata Mutations & Deletion
+// Artifact Metadata Mutations, HEAD Moves & Deletion
 //
-// None of these touch the object store. A rename or description change is metadata only,
-// and a delete leaves the backing object for the object-reaping GC rather than removing
-// it here (see DESIGN §2.2, §4.1, §8.2.1).
+// None of these touch the object store. A rename, description or version limit change is
+// metadata only, though a lower limit prunes versions. A HEAD move points the artifact at a
+// version it already has, whose storage object already exists. A delete leaves the storage objects its versions used rather than removing them here
+// (see DESIGN §2.2, §4.1, §8.2.1).
 
 /*
 RenameArtifact change an artifact's name.
 
-A pure DB update - the backing object key carries a random suffix rather than the name, so
-a rename never touches the object store (see DESIGN §2.2).
+A pure DB update - object keys carry a random suffix rather than the name, so a rename never
+touches the object store (see DESIGN §2.2).
 
 Names are unique within the parent workspace, and the unique index remains the real guard.
 The collision is pre-checked here anyway, for the message: left to the index, a taken name
@@ -39,8 +40,8 @@ carrying the same wording the upload path's `verifyArtifactNameFree` produces.
 */
 func (m *managerImpl) RenameArtifact(
 	ctx context.Context, artifactID string, newName string, activeSession db.Database,
-) (models.Artifact, error) {
-	var updated models.Artifact
+) (models.ArtifactWithHead, error) {
+	var updated models.ArtifactWithHead
 
 	if err := db.ActiveSessionWrapper(
 		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
@@ -67,7 +68,7 @@ func (m *managerImpl) RenameArtifact(
 				)
 			}
 			// Re-read within the same transaction so the returned entry reflects the update.
-			updated, err = dbClient.GetArtifact(dbCtx, artifactID)
+			updated, err = dbClient.GetArtifactWithHead(dbCtx, artifactID)
 			if err != nil {
 				return goutils.NewPersistenceError(
 					fmt.Sprintf("failed to read back renamed artifact %s", artifactID), err, true,
@@ -76,7 +77,7 @@ func (m *managerImpl) RenameArtifact(
 			return nil
 		},
 	); err != nil {
-		return models.Artifact{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
 			fmt.Sprintf("failed to update artifact %s name to '%s'", artifactID, newName), err, true,
 		)
 	}
@@ -149,8 +150,8 @@ func (m *managerImpl) UpdateArtifactDescription(
 	artifactID string,
 	newDescription *string,
 	activeSession db.Database,
-) (models.Artifact, error) {
-	var updated models.Artifact
+) (models.ArtifactWithHead, error) {
+	var updated models.ArtifactWithHead
 
 	if err := db.ActiveSessionWrapper(
 		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
@@ -163,7 +164,7 @@ func (m *managerImpl) UpdateArtifactDescription(
 			}
 			// Re-read within the same transaction so the returned entry reflects the update.
 			var err error
-			updated, err = dbClient.GetArtifact(dbCtx, artifactID)
+			updated, err = dbClient.GetArtifactWithHead(dbCtx, artifactID)
 			if err != nil {
 				return goutils.NewPersistenceError(
 					fmt.Sprintf("failed to read back updated artifact %s", artifactID), err, true,
@@ -172,7 +173,7 @@ func (m *managerImpl) UpdateArtifactDescription(
 			return nil
 		},
 	); err != nil {
-		return models.Artifact{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
 			fmt.Sprintf("failed to update artifact %s description", artifactID), err, true,
 		)
 	}
@@ -181,14 +182,128 @@ func (m *managerImpl) UpdateArtifactDescription(
 }
 
 /*
-DeleteArtifact delete an artifact entry.
+UpdateArtifactVersionLimit change the most versions an artifact keeps.
+
+nil removes the limit, and every version is kept. A limit lower than the artifact's version count
+prunes the oldest versions at once, in the same transaction. HEAD is never pruned. A pruned
+version's storage object stays until maintenance removes it (see DESIGN §2.2, §8.2.1). The
+artifact's revision does not change.
+
+	@param ctx context.Context - execution context
+	@param artifactID string - ID of artifact to update
+	@param maxVersions *int - the most versions the artifact keeps; nil keeps every version. When
+	    set, it must be at least 1.
+	@param activeSession db.Database - if set, this is an existing open DB persistence
+	    layer transaction, and function will perform additional persistence operations
+	    within it.
+	@returns the artifact entry with its new version limit
+*/
+func (m *managerImpl) UpdateArtifactVersionLimit(
+	ctx context.Context,
+	artifactID string,
+	maxVersions *int,
+	activeSession db.Database,
+) (models.ArtifactWithHead, error) {
+	var updated models.ArtifactWithHead
+
+	if err := db.ActiveSessionWrapper(
+		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
+			if err := dbClient.UpdateArtifactVersionLimit(dbCtx, artifactID, maxVersions); err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to update artifact %s version limit", artifactID), err, true,
+				)
+			}
+			// Re-read within the same transaction so the returned entry reflects the update.
+			var err error
+			updated, err = dbClient.GetArtifactWithHead(dbCtx, artifactID)
+			if err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to read back updated artifact %s", artifactID), err, true,
+				)
+			}
+			return nil
+		},
+	); err != nil {
+		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+			fmt.Sprintf("failed to update artifact %s version limit", artifactID), err, true,
+		)
+	}
+
+	return updated, nil
+}
+
+/*
+MoveArtifactHead move an artifact's HEAD to one of its existing versions.
+
+The version must belong to the artifact; another artifact's version is a not-found. A version
+whose bytes were lost is refused with a `ConsistencyError`. Every move, including one to the
+version already at HEAD, raises the revision by one (see DESIGN §7.5.2).
+
+With an expected revision, the move is a compare-and-swap: an artifact that has moved past it
+is left untouched, and an `ArtifactRevisionConflictError` is returned. Without one, the move is
+last-writer-wins.
+
+	@param ctx context.Context - execution context
+	@param artifactID string - ID of the artifact
+	@param versionID string - ID of the version to make HEAD
+	@param expectedRevision *int64 - if set, only move HEAD while the artifact is still at this
+	    revision
+	@param activeSession db.Database - if set, this is an existing open DB persistence
+	    layer transaction, and function will perform additional persistence operations
+	    within it.
+	@returns the artifact entry with its new HEAD
+*/
+func (m *managerImpl) MoveArtifactHead(
+	ctx context.Context,
+	artifactID string,
+	versionID string,
+	expectedRevision *int64,
+	activeSession db.Database,
+) (models.ArtifactWithHead, error) {
+	var updated models.ArtifactWithHead
+
+	if err := db.ActiveSessionWrapper(
+		ctx, activeSession, m.persistence, func(dbCtx context.Context, dbClient db.Database) error {
+			if err := dbClient.MoveArtifactHead(
+				dbCtx, artifactID, versionID, expectedRevision,
+			); err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to move artifact %s HEAD to version %s", artifactID, versionID),
+					err,
+					true,
+				)
+			}
+			// Re-read within the same transaction so the returned entry reflects the move.
+			var err error
+			updated, err = dbClient.GetArtifactWithHead(dbCtx, artifactID)
+			if err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to read back artifact %s after moving its HEAD", artifactID),
+					err,
+					true,
+				)
+			}
+			return nil
+		},
+	); err != nil {
+		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+			fmt.Sprintf("failed to move artifact %s HEAD to version %s", artifactID, versionID),
+			err,
+			true,
+		)
+	}
+
+	return updated, nil
+}
+
+/*
+DeleteArtifact delete an artifact entry, and its versions with it.
 
 Idempotent - deleting an absent entry is a no-op.
 
-No object-store interaction: the object the entry referenced is left in the store and
-reclaimed later by the object-reaping GC. Deleting it here would place a second reclaimer
-alongside the GC, and the DB is what is authoritative for what exists (see DESIGN §2.2.1,
-§4.1, §8.2.1).
+No object-store interaction: the storage objects its versions used stay, both their entries
+and their bytes. Deleting them here would place a second reclaimer alongside maintenance, and
+the DB is what is authoritative for what exists (see DESIGN §2.2.1, §4.1, §8.2.1).
 
 	@param ctx context.Context - execution context
 	@param artifactID string - ID of artifact to delete

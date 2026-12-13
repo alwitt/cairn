@@ -33,13 +33,35 @@ const (
 	SystemEventTypeNewArtifact SystemEventTypeENUM = "NEW_ARTIFACT"
 	// SystemEventTypeRenameArtifact renamed an artifact
 	SystemEventTypeRenameArtifact SystemEventTypeENUM = "RENAME_ARTIFACT"
-	// SystemEventTypeUpdateArtifactObject an artifact was repointed at a new backing object
+	// SystemEventTypeUpdateArtifactObject an artifact was repointed at a new backing object.
+	// Nothing writes it: a content update records NEW_ARTIFACT_VERSION and
+	// MOVE_ARTIFACT_HEAD. It stays so audit rows that carry it still parse.
 	SystemEventTypeUpdateArtifactObject SystemEventTypeENUM = "UPDATE_ARTIFACT_OBJECT"
 	// SystemEventTypeArtifactMissingObject an artifact was quarantined as missing its
-	// backing object
+	// backing object. Nothing writes it: lost bytes record DELETE_MISSING_STORAGE_OBJECT. It
+	// stays so audit rows that carry it still parse.
 	SystemEventTypeArtifactMissingObject SystemEventTypeENUM = "ARTIFACT_MISSING_OBJECT"
 	// SystemEventTypeDeleteArtifact deleted an artifact
 	SystemEventTypeDeleteArtifact SystemEventTypeENUM = "DELETE_ARTIFACT"
+	// SystemEventTypeNewArtifactVersion defined a new artifact version
+	SystemEventTypeNewArtifactVersion SystemEventTypeENUM = "NEW_ARTIFACT_VERSION"
+	// SystemEventTypeMoveArtifactHead moved an artifact's HEAD to another version
+	SystemEventTypeMoveArtifactHead SystemEventTypeENUM = "MOVE_ARTIFACT_HEAD"
+	// SystemEventTypePruneArtifactVersions pruned an artifact's oldest versions to keep it
+	// within its version limit
+	SystemEventTypePruneArtifactVersions SystemEventTypeENUM = "PRUNE_ARTIFACT_VERSIONS"
+	// SystemEventTypeUpdateArtifactVersionLimit changed an artifact's version limit
+	SystemEventTypeUpdateArtifactVersionLimit SystemEventTypeENUM = "UPDATE_ARTIFACT_VERSION_LIMIT"
+
+	// --- Storage object events ---
+
+	// SystemEventTypeNewStorageObject recorded a new storage object
+	SystemEventTypeNewStorageObject SystemEventTypeENUM = "NEW_STORAGE_OBJECT"
+	// SystemEventTypeDeleteStorageObject deleted a storage object entry
+	SystemEventTypeDeleteStorageObject SystemEventTypeENUM = "DELETE_STORAGE_OBJECT"
+	// SystemEventTypeDeleteMissingStorageObject deleted the entry of a storage object whose
+	// bytes are gone
+	SystemEventTypeDeleteMissingStorageObject SystemEventTypeENUM = "DELETE_MISSING_STORAGE_OBJECT"
 )
 
 // Values all valid SystemEventTypeENUM values
@@ -54,6 +76,13 @@ func (SystemEventTypeENUM) Values() []SystemEventTypeENUM {
 		SystemEventTypeUpdateArtifactObject,
 		SystemEventTypeArtifactMissingObject,
 		SystemEventTypeDeleteArtifact,
+		SystemEventTypeNewArtifactVersion,
+		SystemEventTypeMoveArtifactHead,
+		SystemEventTypePruneArtifactVersions,
+		SystemEventTypeUpdateArtifactVersionLimit,
+		SystemEventTypeNewStorageObject,
+		SystemEventTypeDeleteStorageObject,
+		SystemEventTypeDeleteMissingStorageObject,
 	}
 }
 
@@ -140,6 +169,34 @@ func parseSystemEventMetadata(
 		var parsed SystemEventDeleteArtifact
 		return parsed, unmarshalAndValidate(&parsed)
 
+	case SystemEventTypeNewArtifactVersion:
+		var parsed SystemEventNewArtifactVersion
+		return parsed, unmarshalAndValidate(&parsed)
+
+	case SystemEventTypeMoveArtifactHead:
+		var parsed SystemEventMoveArtifactHead
+		return parsed, unmarshalAndValidate(&parsed)
+
+	case SystemEventTypePruneArtifactVersions:
+		var parsed SystemEventPruneArtifactVersions
+		return parsed, unmarshalAndValidate(&parsed)
+
+	case SystemEventTypeUpdateArtifactVersionLimit:
+		var parsed SystemEventUpdateArtifactVersionLimit
+		return parsed, unmarshalAndValidate(&parsed)
+
+	case SystemEventTypeNewStorageObject:
+		var parsed SystemEventNewStorageObject
+		return parsed, unmarshalAndValidate(&parsed)
+
+	case SystemEventTypeDeleteStorageObject:
+		var parsed SystemEventDeleteStorageObject
+		return parsed, unmarshalAndValidate(&parsed)
+
+	case SystemEventTypeDeleteMissingStorageObject:
+		var parsed SystemEventDeleteMissingStorageObject
+		return parsed, unmarshalAndValidate(&parsed)
+
 	default:
 		return nil, goutils.NewConsistencyError(
 			fmt.Sprintf("unsupported system event type '%s'", eventType), nil, true,
@@ -200,7 +257,11 @@ type SystemEventDeleteWorkspace struct {
 // place that association lives, so denormalizing it here keeps the audit entry self-contained
 // once the row is gone — whether deleted directly or cascaded away with its workspace.
 
-// SystemEventNewArtifact records the definition of a new artifact
+// SystemEventNewArtifact records the definition of a new artifact.
+//
+// The object key, content type and size are those of the storage object holding the first
+// version's bytes. The version and object IDs are optional: audit rows written before
+// artifacts had versions do not carry them.
 type SystemEventNewArtifact struct {
 	// WorkspaceID ID of the parent workspace
 	WorkspaceID string `json:"workspace_id" validate:"required,uuid"`
@@ -214,6 +275,10 @@ type SystemEventNewArtifact struct {
 	MIMEType string `json:"mime_type" validate:"required"`
 	// Size size of the backing object in bytes
 	Size int64 `json:"size" validate:"gte=0"`
+	// VersionID ID of the artifact's first version, its HEAD
+	VersionID string `json:"version_id,omitempty"`
+	// ObjectID ID of the storage object holding the first version's bytes
+	ObjectID string `json:"object_id,omitempty"`
 }
 
 // SystemEventRenameArtifact records the rename of an artifact.
@@ -277,8 +342,11 @@ type SystemEventArtifactMissingObject struct {
 	ObjectKey string `json:"object_key" validate:"required"`
 }
 
-// SystemEventDeleteArtifact records the deletion of an artifact. The object the row referenced
-// is left in the store for the object-reaping GC, so its key is preserved here.
+// SystemEventDeleteArtifact records the deletion of an artifact.
+//
+// The artifact's versions are deleted with it, and are listed here. The storage objects they
+// pointed at stay for the object reaper. Audit rows written before artifacts had versions carry
+// the object key instead; both fields are optional so either kind parses.
 type SystemEventDeleteArtifact struct {
 	// WorkspaceID ID of the parent workspace
 	WorkspaceID string `json:"workspace_id" validate:"required,uuid"`
@@ -286,6 +354,119 @@ type SystemEventDeleteArtifact struct {
 	ArtifactID string `json:"artifact_id" validate:"required"`
 	// ArtifactName name of the deleted artifact
 	ArtifactName string `json:"artifact_name" validate:"required,valid_name"`
-	// ObjectKey the object key which backed the deleted artifact
+	// ObjectKey the object key which backed the deleted artifact, in rows written before
+	// artifacts had versions
+	ObjectKey string `json:"object_key,omitempty"`
+	// VersionIDs IDs of the versions deleted with the artifact, oldest first
+	VersionIDs []string `json:"version_ids,omitempty" validate:"dive,required"`
+}
+
+// SystemEventNewArtifactVersion records the definition of a new artifact version
+type SystemEventNewArtifactVersion struct {
+	// WorkspaceID ID of the parent artifact's workspace
+	WorkspaceID string `json:"workspace_id" validate:"required,uuid"`
+	// ArtifactID ID of the parent artifact
+	ArtifactID string `json:"artifact_id" validate:"required"`
+	// ArtifactName name of the parent artifact
+	ArtifactName string `json:"artifact_name" validate:"required,valid_name"`
+	// VersionID ID of the new artifact version
+	VersionID string `json:"version_id" validate:"required"`
+	// ObjectID ID of the storage object holding the version's bytes
+	ObjectID string `json:"object_id" validate:"required"`
+}
+
+// SystemEventMoveArtifactHead records an artifact's HEAD moving to another version.
+//
+// A content update moves HEAD to the version it just added; a HEAD move can also go back to an
+// older version. Either way the revision goes up by one.
+type SystemEventMoveArtifactHead struct {
+	// WorkspaceID ID of the parent workspace
+	WorkspaceID string `json:"workspace_id" validate:"required,uuid"`
+	// ArtifactID ID of the artifact
+	ArtifactID string `json:"artifact_id" validate:"required"`
+	// ArtifactName name of the artifact
+	ArtifactName string `json:"artifact_name" validate:"required,valid_name"`
+	// OldVersionID the HEAD version before the move
+	OldVersionID string `json:"old_version_id" validate:"required"`
+	// NewVersionID the HEAD version after the move
+	NewVersionID string `json:"new_version_id" validate:"required"`
+	// OldRevision the artifact's content revision before the move
+	OldRevision int64 `json:"old_revision" validate:"gte=1"`
+	// NewRevision the artifact's content revision after the move
+	NewRevision int64 `json:"new_revision" validate:"gte=1"`
+}
+
+// SystemEventPruneArtifactVersions records the oldest versions of an artifact pruned to keep it
+// within its version limit. The storage objects the versions pointed at stay for the object
+// reaper.
+type SystemEventPruneArtifactVersions struct {
+	// WorkspaceID ID of the parent workspace
+	WorkspaceID string `json:"workspace_id" validate:"required,uuid"`
+	// ArtifactID ID of the artifact
+	ArtifactID string `json:"artifact_id" validate:"required"`
+	// ArtifactName name of the artifact
+	ArtifactName string `json:"artifact_name" validate:"required,valid_name"`
+	// VersionIDs the IDs of the pruned versions, oldest first
+	VersionIDs []string `json:"version_ids" validate:"required,min=1,dive,required"`
+}
+
+// SystemEventUpdateArtifactVersionLimit records a change to an artifact's version limit
+type SystemEventUpdateArtifactVersionLimit struct {
+	// WorkspaceID ID of the parent workspace
+	WorkspaceID string `json:"workspace_id" validate:"required,uuid"`
+	// ArtifactID ID of the artifact
+	ArtifactID string `json:"artifact_id" validate:"required"`
+	// ArtifactName name of the artifact
+	ArtifactName string `json:"artifact_name" validate:"required,valid_name"`
+	// OldMaxVersions the version limit before the change; nil means no limit
+	OldMaxVersions *int `json:"old_max_versions,omitempty" validate:"omitempty,min=1"`
+	// NewMaxVersions the version limit after the change; nil means no limit
+	NewMaxVersions *int `json:"new_max_versions,omitempty" validate:"omitempty,min=1"`
+}
+
+// --------------------------------------------------------------------------------------
+// Storage object event metadata
+//
+// A storage object can be used by artifacts in many workspaces, so these events record no
+// workspace ID.
+
+// SystemEventNewStorageObject records a new storage object entry
+type SystemEventNewStorageObject struct {
+	// ObjectID ID of the new storage object
+	ObjectID string `json:"object_id" validate:"required"`
+	// ObjectKey the complete object key of the object
 	ObjectKey string `json:"object_key" validate:"required"`
+	// Checksum SHA-256 of the object's bytes, base64 encoded
+	Checksum string `json:"checksum" validate:"required,sha256_b64"`
+	// MIMEType server-sniffed content type of the object
+	MIMEType string `json:"mime_type" validate:"required"`
+	// Size size of the object in bytes
+	Size int64 `json:"size" validate:"gte=0"`
+}
+
+// SystemEventDeleteStorageObject records the deletion of a storage object entry. Deleting the
+// entry does not touch the bucket, so the bytes may still be there; the key is kept here as the
+// record of where they were.
+type SystemEventDeleteStorageObject struct {
+	// ObjectID ID of the deleted storage object
+	ObjectID string `json:"object_id" validate:"required"`
+	// ObjectKey the complete object key of the object
+	ObjectKey string `json:"object_key" validate:"required"`
+	// Checksum SHA-256 of the object's bytes, base64 encoded
+	Checksum string `json:"checksum" validate:"required,sha256_b64"`
+}
+
+// SystemEventDeleteMissingStorageObject records the deletion of a storage object entry whose
+// bytes are gone. A data-loss signal, kept apart from the routine delete: it lists the artifact
+// versions the loss emptied, which stay with no object.
+type SystemEventDeleteMissingStorageObject struct {
+	// ObjectID ID of the deleted storage object
+	ObjectID string `json:"object_id" validate:"required"`
+	// ObjectKey the object key which resolved to no object
+	ObjectKey string `json:"object_key" validate:"required"`
+	// Checksum SHA-256 of the lost bytes, base64 encoded
+	Checksum string `json:"checksum" validate:"required,sha256_b64"`
+	// VersionIDs IDs of the artifact versions which pointed at the object, and now point at
+	// none
+	VersionIDs []string `json:"version_ids" validate:"dive,required"`
 }
