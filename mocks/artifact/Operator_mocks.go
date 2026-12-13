@@ -40,7 +40,7 @@ func (_m *Operator) EXPECT() *Operator_Expecter {
 }
 
 // DownloadArtifact provides a mock function for the type Operator
-func (_mock *Operator) DownloadArtifact(ctx context.Context, workspace models.Workspace, artifact models.Artifact, targetPath string) error {
+func (_mock *Operator) DownloadArtifact(ctx context.Context, workspace models.Workspace, artifact models.ArtifactWithHead, targetPath string) error {
 	ret := _mock.Called(ctx, workspace, artifact, targetPath)
 
 	if len(ret) == 0 {
@@ -48,7 +48,7 @@ func (_mock *Operator) DownloadArtifact(ctx context.Context, workspace models.Wo
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, models.Artifact, string) error); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, models.ArtifactWithHead, string) error); ok {
 		r0 = returnFunc(ctx, workspace, artifact, targetPath)
 	} else {
 		r0 = ret.Error(0)
@@ -64,13 +64,13 @@ type Operator_DownloadArtifact_Call struct {
 // DownloadArtifact is a helper method to define mock.On call
 //   - ctx context.Context
 //   - workspace models.Workspace
-//   - artifact models.Artifact
+//   - artifact models.ArtifactWithHead
 //   - targetPath string
 func (_e *Operator_Expecter) DownloadArtifact(ctx interface{}, workspace interface{}, artifact interface{}, targetPath interface{}) *Operator_DownloadArtifact_Call {
 	return &Operator_DownloadArtifact_Call{Call: _e.mock.On("DownloadArtifact", ctx, workspace, artifact, targetPath)}
 }
 
-func (_c *Operator_DownloadArtifact_Call) Run(run func(ctx context.Context, workspace models.Workspace, artifact models.Artifact, targetPath string)) *Operator_DownloadArtifact_Call {
+func (_c *Operator_DownloadArtifact_Call) Run(run func(ctx context.Context, workspace models.Workspace, artifact models.ArtifactWithHead, targetPath string)) *Operator_DownloadArtifact_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -80,9 +80,9 @@ func (_c *Operator_DownloadArtifact_Call) Run(run func(ctx context.Context, work
 		if args[1] != nil {
 			arg1 = args[1].(models.Workspace)
 		}
-		var arg2 models.Artifact
+		var arg2 models.ArtifactWithHead
 		if args[2] != nil {
-			arg2 = args[2].(models.Artifact)
+			arg2 = args[2].(models.ArtifactWithHead)
 		}
 		var arg3 string
 		if args[3] != nil {
@@ -103,30 +103,30 @@ func (_c *Operator_DownloadArtifact_Call) Return(err error) *Operator_DownloadAr
 	return _c
 }
 
-func (_c *Operator_DownloadArtifact_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, artifact models.Artifact, targetPath string) error) *Operator_DownloadArtifact_Call {
+func (_c *Operator_DownloadArtifact_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, artifact models.ArtifactWithHead, targetPath string) error) *Operator_DownloadArtifact_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // UpdateArtifact provides a mock function for the type Operator
-func (_mock *Operator) UpdateArtifact(ctx context.Context, workspace models.Workspace, artifact models.Artifact, sourcePath string, activeSession db.Database) (models.Artifact, error) {
+func (_mock *Operator) UpdateArtifact(ctx context.Context, workspace models.Workspace, artifact models.ArtifactWithHead, sourcePath string, activeSession db.Database) (models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, workspace, artifact, sourcePath, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for UpdateArtifact")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, models.Artifact, string, db.Database) (models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, models.ArtifactWithHead, string, db.Database) (models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, workspace, artifact, sourcePath, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, models.Artifact, string, db.Database) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, models.ArtifactWithHead, string, db.Database) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, workspace, artifact, sourcePath, activeSession)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Workspace, models.Artifact, string, db.Database) error); ok {
+	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Workspace, models.ArtifactWithHead, string, db.Database) error); ok {
 		r1 = returnFunc(ctx, workspace, artifact, sourcePath, activeSession)
 	} else {
 		r1 = ret.Error(1)
@@ -142,14 +142,14 @@ type Operator_UpdateArtifact_Call struct {
 // UpdateArtifact is a helper method to define mock.On call
 //   - ctx context.Context
 //   - workspace models.Workspace
-//   - artifact models.Artifact
+//   - artifact models.ArtifactWithHead
 //   - sourcePath string
 //   - activeSession db.Database
 func (_e *Operator_Expecter) UpdateArtifact(ctx interface{}, workspace interface{}, artifact interface{}, sourcePath interface{}, activeSession interface{}) *Operator_UpdateArtifact_Call {
 	return &Operator_UpdateArtifact_Call{Call: _e.mock.On("UpdateArtifact", ctx, workspace, artifact, sourcePath, activeSession)}
 }
 
-func (_c *Operator_UpdateArtifact_Call) Run(run func(ctx context.Context, workspace models.Workspace, artifact models.Artifact, sourcePath string, activeSession db.Database)) *Operator_UpdateArtifact_Call {
+func (_c *Operator_UpdateArtifact_Call) Run(run func(ctx context.Context, workspace models.Workspace, artifact models.ArtifactWithHead, sourcePath string, activeSession db.Database)) *Operator_UpdateArtifact_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -159,9 +159,9 @@ func (_c *Operator_UpdateArtifact_Call) Run(run func(ctx context.Context, worksp
 		if args[1] != nil {
 			arg1 = args[1].(models.Workspace)
 		}
-		var arg2 models.Artifact
+		var arg2 models.ArtifactWithHead
 		if args[2] != nil {
-			arg2 = args[2].(models.Artifact)
+			arg2 = args[2].(models.ArtifactWithHead)
 		}
 		var arg3 string
 		if args[3] != nil {
@@ -182,33 +182,33 @@ func (_c *Operator_UpdateArtifact_Call) Run(run func(ctx context.Context, worksp
 	return _c
 }
 
-func (_c *Operator_UpdateArtifact_Call) Return(artifact1 models.Artifact, err error) *Operator_UpdateArtifact_Call {
-	_c.Call.Return(artifact1, err)
+func (_c *Operator_UpdateArtifact_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Operator_UpdateArtifact_Call {
+	_c.Call.Return(artifactWithHead, err)
 	return _c
 }
 
-func (_c *Operator_UpdateArtifact_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, artifact models.Artifact, sourcePath string, activeSession db.Database) (models.Artifact, error)) *Operator_UpdateArtifact_Call {
+func (_c *Operator_UpdateArtifact_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, artifact models.ArtifactWithHead, sourcePath string, activeSession db.Database) (models.ArtifactWithHead, error)) *Operator_UpdateArtifact_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // UploadArtifact provides a mock function for the type Operator
-func (_mock *Operator) UploadArtifact(ctx context.Context, workspace models.Workspace, sourcePath string, name string, description *string, activeSession db.Database) (models.Artifact, error) {
+func (_mock *Operator) UploadArtifact(ctx context.Context, workspace models.Workspace, sourcePath string, name string, description *string, activeSession db.Database) (models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, workspace, sourcePath, name, description, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for UploadArtifact")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) (models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) (models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, workspace, sourcePath, name, description, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, workspace, sourcePath, name, description, activeSession)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Workspace, string, string, *string, db.Database) error); ok {
 		r1 = returnFunc(ctx, workspace, sourcePath, name, description, activeSession)
@@ -272,12 +272,12 @@ func (_c *Operator_UploadArtifact_Call) Run(run func(ctx context.Context, worksp
 	return _c
 }
 
-func (_c *Operator_UploadArtifact_Call) Return(artifact models.Artifact, err error) *Operator_UploadArtifact_Call {
-	_c.Call.Return(artifact, err)
+func (_c *Operator_UploadArtifact_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Operator_UploadArtifact_Call {
+	_c.Call.Return(artifactWithHead, err)
 	return _c
 }
 
-func (_c *Operator_UploadArtifact_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, sourcePath string, name string, description *string, activeSession db.Database) (models.Artifact, error)) *Operator_UploadArtifact_Call {
+func (_c *Operator_UploadArtifact_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, sourcePath string, name string, description *string, activeSession db.Database) (models.ArtifactWithHead, error)) *Operator_UploadArtifact_Call {
 	_c.Call.Return(run)
 	return _c
 }

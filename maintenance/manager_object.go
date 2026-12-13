@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/alwitt/cairn/db"
@@ -16,9 +17,8 @@ import (
 // Object Store Reconciliation
 //
 // The DB is authoritative for what exists; the object store is reconciled toward it (see DESIGN
-// §2.2.1, §8.2.1). Neither artifact nor workspace deletion touches the store, so this is where
-// every freed object is eventually reclaimed - and the only place in the system an object is
-// ever deleted.
+// §2.2.1, §8.2.1). Neither artifact nor workspace deletion touches the store, so this is the
+// only place in the system an object is ever deleted.
 
 // objectListPageSize the number of object keys read per listing call.
 //
@@ -152,22 +152,22 @@ until registration copies it away. Configure `objAgeOutSec` above `putUrlTTL` pl
 registration takes, or a slow upload is reclaimed out from under itself. The two settings are
 independent and nothing checks the relationship between them.
 
+The sweep always covers the whole staging prefix, so every workspace's staging objects.
+
 	@param ctx context.Context - execution context
 	@param timestamp time.Time - the current timestamp, which the grace window is measured back
 	    from
-	@param workspaceID *string - optionally, confine the sweep to one workspace's staging key
-	    namespace; nil sweeps every workspace's
 	@returns what the sweep observed and reclaimed
 */
 func (m *managerImpl) DeleteOrphanedStagingObjects(
-	ctx context.Context, timestamp time.Time, workspaceID *string,
+	ctx context.Context, timestamp time.Time,
 ) (StagingReapReport, error) {
 	logTags := m.GetLogTagsForContext(ctx)
 
 	var report StagingReapReport
 
 	cutoff := m.orphanCutoff(timestamp)
-	prefix := m.stagingKeyPrefix(workspaceID)
+	prefix := sweepPrefix(m.storeConfig.Prefix.StagingKeyPrefix())
 
 	var failures []error
 	var startAfter *string
@@ -223,68 +223,226 @@ func (m *managerImpl) DeleteOrphanedStagingObjects(
 }
 
 /*
-ReconcileStorageObjects settle the artifact entries against the objects backing them, in both
-directions (see DESIGN §8.2.1 items 2 and 3).
+DeleteUnreferencedStorageObjects remove the storage objects no artifact version uses, once they
+have aged out (see DESIGN §8.2.1 item 4).
 
-This is the sole object-deleter in the system. Deleting an artifact or a workspace is a plain
-row delete that leaves the object untouched (see DESIGN §4.1), so a freed object only ever
-reaches reclamation through here.
+A storage object stays after the versions that used it are pruned or deleted with their
+artifact. This removes it: its entry first, then its bytes. It always covers the whole store
+prefix, and never lists the store: the entries name the keys to delete.
 
-Both directions fall out of one pass over the entries, which is why they are not separate calls
-- asking the same question twice would scan the store twice to learn the same thing.
+The age counts from when the entry was written, not from when its last version went. An entry
+never changes after it is written, so there is no later time to count from.
+
+The entry goes first, and the order is load-bearing:
+  - The routine delete locks the entry and is refused while a version uses the object, so no
+    version can start using it between the check and the delete. Once the entry is gone, the
+    foreign key refuses any new version on it.
+  - A new upload of the same content then finds no entry and copies to a new random key; a key
+    is never reused. So the bytes at the old key belong to no one and can go.
+  - If deleting the bytes fails, they are left with no entry, and `ReconcileStorageObjects`
+    reclaims them as an unclaimed object.
+  - Deleting the bytes first would be wrong: if the entry delete were then refused, a version
+    would point at bytes that are gone.
+
+A write that found the entry by its checksum just before the delete fails when it adds its
+version. Its caller sees the error, and a retry copies to a new key.
 
 	@param ctx context.Context - execution context
 	@param timestamp time.Time - the current timestamp, which the grace window is measured back
 	    from
-	@param workspaceID *string - optionally, confine the reconciliation to one workspace's
-	    entries and storage key namespace; nil reconciles every workspace's
-	@returns what the reconciliation observed, reclaimed, and flagged
+	@returns what the sweep observed and removed
+*/
+func (m *managerImpl) DeleteUnreferencedStorageObjects(
+	ctx context.Context, timestamp time.Time,
+) (UnreferencedObjectReapReport, error) {
+	logTags := m.GetLogTagsForContext(ctx)
+
+	var report UnreferencedObjectReapReport
+
+	cutoff := timestamp.Add(-m.maintenanceConfig.UnreferencedStorageObjectAgeOut())
+	prefix := sweepPrefix(m.storeConfig.Prefix.StoreKeyPrefix())
+
+	entries, err := m.readStorageObjectEntries(
+		ctx, db.StorageObjectQueryFilter{ObjectKeyPrefix: &prefix, UnusedOnly: true},
+	)
+	if err != nil {
+		return report, models.NewMaintenanceError(
+			"failed to reclaim unreferenced storage objects", err, true,
+		)
+	}
+
+	report.Examined = len(entries)
+
+	var agedOut []models.StorageObject
+	for _, entry := range entries {
+		if !entry.CreatedAt.Before(cutoff) {
+			report.Retained++
+			continue
+		}
+		agedOut = append(agedOut, entry)
+	}
+
+	// In batches, so one bulk delete of the bytes never names more keys than a listing page
+	// holds.
+	var failures []error
+	for batch := range slices.Chunk(agedOut, objectListPageSize) {
+		var removedKeys []string
+		for _, entry := range batch {
+			removed, err := m.deleteUnreferencedStorageObject(ctx, entry)
+			if err != nil {
+				failures = append(failures, err)
+			}
+			if !removed {
+				report.Retained++
+				continue
+			}
+			removedKeys = append(removedKeys, entry.ObjectKey)
+		}
+
+		report.Deleted += len(removedKeys)
+
+		_, deleteFailures := m.deleteObjects(ctx, removedKeys)
+		failures = append(failures, deleteFailures...)
+	}
+
+	log.
+		WithFields(logTags).
+		WithField("examined", report.Examined).
+		WithField("deleted", report.Deleted).
+		Debug("Swept unreferenced storage objects")
+
+	if len(failures) > 0 {
+		return report, models.NewMaintenanceError(
+			fmt.Sprintf(
+				"failed to reclaim %d of the %d unreferenced storage objects examined",
+				len(failures), report.Examined,
+			), errors.Join(failures...), true,
+		)
+	}
+
+	return report, nil
+}
+
+/*
+deleteUnreferencedStorageObject delete the entry of one storage object no artifact version uses.
+
+Its own transaction, so one entry's failure can't roll back another's, and so the delete stays
+atomic with the audit event persistence records alongside it.
+
+	@param ctx context.Context - execution context
+	@param entry models.StorageObject - the storage object to delete
+	@returns whether the entry is gone. False, with no error, when a version started using the
+	    object after the sweep read it.
+*/
+func (m *managerImpl) deleteUnreferencedStorageObject(
+	ctx context.Context, entry models.StorageObject,
+) (bool, error) {
+	logTags := m.GetLogTagsForContext(ctx)
+
+	inUse := false
+	if err := m.persistence.UseDatabaseInTransaction(
+		ctx, func(dbCtx context.Context, dbClient db.Database) error {
+			err := dbClient.DeleteStorageObject(dbCtx, entry.ID)
+			if err == nil {
+				return nil
+			}
+			var inUseErr models.StorageObjectInUseError
+			if errors.As(err, &inUseErr) {
+				// Nothing was changed, so there is nothing to roll back.
+				inUse = true
+				return nil
+			}
+			return goutils.NewPersistenceError(
+				fmt.Sprintf("failed to delete unreferenced storage object %s", entry.ID), err, true,
+			)
+		},
+	); err != nil {
+		log.
+			WithError(err).
+			WithFields(logTags).
+			WithField("object", entry.ID).
+			WithField("object_key", entry.ObjectKey).
+			Error("Failed to delete unreferenced storage object")
+		return false, err
+	}
+
+	if inUse {
+		log.
+			WithFields(logTags).
+			WithField("object", entry.ID).
+			WithField("object_key", entry.ObjectKey).
+			Debug("Kept storage object a new version started using")
+		return false, nil
+	}
+
+	log.
+		WithFields(logTags).
+		WithField("object", entry.ID).
+		WithField("object_key", entry.ObjectKey).
+		Debug("Deleted unreferenced storage object")
+	return true, nil
+}
+
+/*
+ReconcileStorageObjects settle the storage object entries against the objects in the store, in
+both directions (see DESIGN §8.2.1 items 2 and 3).
+
+With the staging and unreferenced object sweeps, this is the only place an object is deleted.
+Deleting an artifact or a workspace is a plain row delete that leaves every object untouched
+(see DESIGN §4.1).
+
+Both directions fall out of one pass over the entries, which is why they are not separate calls
+- asking the same question twice would scan the store twice to learn the same thing.
+
+It always covers the whole store prefix. A storage object can be shared by artifacts in
+different workspaces, so its key carries no workspace ID, and there is no smaller unit to
+reconcile.
+
+	@param ctx context.Context - execution context
+	@param timestamp time.Time - the current timestamp, which the grace window is measured back
+	    from
+	@returns what the reconciliation observed, reclaimed, and found missing
 */
 func (m *managerImpl) ReconcileStorageObjects(
-	ctx context.Context, timestamp time.Time, workspaceID *string,
+	ctx context.Context, timestamp time.Time,
 ) (StorageReconcileReport, error) {
 	logTags := m.GetLogTagsForContext(ctx)
 
 	var report StorageReconcileReport
 
-	// One cutoff for both directions. The reclamations and the quarantines are two readings of
-	// the same grace window (see DESIGN §8.2.1 item 3), so they must not be able to disagree
-	// about where it falls.
+	// One cutoff for both directions. The reclamations and the missing-object removals are two
+	// readings of the same grace window (see DESIGN §8.2.1 item 3), so they must not be able to
+	// disagree about where it falls.
 	cutoff := m.orphanCutoff(timestamp)
+
+	prefix := sweepPrefix(m.storeConfig.Prefix.StoreKeyPrefix())
 
 	// Read the entries BEFORE listing the store, and the ordering is load-bearing. An entry is
 	// only ever inserted AFTER its object copy completes (see DESIGN §6.1), so an entry read
 	// here is guaranteed to have had its object already, and the later listing will find it.
 	// Listing first inverts that: a registration completing between the two reads leaves an
-	// entry pointing at an object the listing never returned, and the sweep would raise a
-	// data-loss alarm against a perfectly healthy artifact.
-	entries, err := m.readArtifactEntries(ctx, workspaceID)
+	// entry pointing at an object the listing never returned, and the sweep would delete the
+	// entry of a perfectly healthy object as missing.
+	//
+	// Only the entries under the listed prefix are read, and that filter matters too: the
+	// listing never shows an object outside the prefix, so an entry whose key is outside it
+	// would be taken for lost content and removed.
+	entries, err := m.readStorageObjectEntries(
+		ctx, db.StorageObjectQueryFilter{ObjectKeyPrefix: &prefix},
+	)
 	if err != nil {
 		return report, models.NewMaintenanceError(
 			"failed to reconcile storage objects", err, true,
 		)
 	}
 
-	// Whether an object is claimed is answered by entries in EVERY state. A quarantined entry
-	// still names its object key, and should that object ever reappear it is that artifact's
-	// data being recovered, not garbage to reap.
-	associated := make(map[string]bool, len(entries))
-
-	// What the store failed to show is asked only of `RECORDED` entries, and that restriction
-	// is what keeps an already-quarantined entry from being flagged again. The persistence
-	// layer permits the `MISSING_OBJECT` -> `MISSING_OBJECT` self-transition and records an
-	// audit event on every flag, so re-flagging would republish the same data-loss incident on
-	// every sweep, forever.
-	unobserved := make(map[string]models.Artifact, len(entries))
+	// The entries the store has not shown yet, by key. An object is claimed when an entry names
+	// its key, whether or not a version uses it. Whatever is left after the listing is missing.
+	unobserved := make(map[string]models.StorageObject, len(entries))
 
 	for _, entry := range entries {
-		associated[entry.ObjectKey] = true
-		if entry.State == models.ArtifactStateRecorded {
-			unobserved[entry.ObjectKey] = entry
-		}
+		unobserved[entry.ObjectKey] = entry
 	}
-
-	prefix := m.storeKeyPrefix(workspaceID)
 
 	var failures []error
 	var startAfter *string
@@ -303,9 +461,10 @@ func (m *managerImpl) ReconcileStorageObjects(
 
 		var reclaim []string
 		for _, object := range objects {
-			if associated[object.Key] {
-				// Claimed, so the entry holding it has now been seen backed. Nothing more is
-				// asked of this key.
+			if _, claimed := unobserved[object.Key]; claimed {
+				// Claimed, so the entry naming it has now been seen backed. Each page starts
+				// after the last key of the one before, so the listing shows a key only once,
+				// and removing it here leaves nothing more to ask of it.
 				delete(unobserved, object.Key)
 				continue
 			}
@@ -330,15 +489,15 @@ func (m *managerImpl) ReconcileStorageObjects(
 		startAfter = &objects[len(objects)-1].Key
 	}
 
-	flagged, flagFailures := m.quarantineUnbackedArtifacts(ctx, cutoff, unobserved)
-	report.FlaggedMissing = flagged
-	failures = append(failures, flagFailures...)
+	missing, removeFailures := m.removeMissingStorageObjects(ctx, cutoff, unobserved)
+	report.MissingObjects = missing
+	failures = append(failures, removeFailures...)
 
 	log.
 		WithFields(logTags).
 		WithField("examined", report.Examined).
 		WithField("deleted", report.Deleted).
-		WithField("flagged", len(report.FlaggedMissing)).
+		WithField("missing", len(report.MissingObjects)).
 		Debug("Reconciled storage objects")
 
 	if len(failures) > 0 {
@@ -353,28 +512,23 @@ func (m *managerImpl) ReconcileStorageObjects(
 }
 
 /*
-readArtifactEntries read the artifact entries the reconciliation compares the store against.
-
-Every state is read, not just `RECORDED`: the two questions the reconciliation asks need
-different subsets, and taking the superset once is what lets a single dump answer both.
+readStorageObjectEntries read the storage object entries a sweep works from.
 
 	@param ctx context.Context - execution context
-	@param workspaceID *string - optionally, confine the read to one workspace's entries
-	@returns the artifact entries
+	@param filters db.StorageObjectQueryFilter - which entries to read
+	@returns the storage object entries the filter matches
 */
-func (m *managerImpl) readArtifactEntries(
-	ctx context.Context, workspaceID *string,
-) ([]models.Artifact, error) {
-	var entries []models.Artifact
+func (m *managerImpl) readStorageObjectEntries(
+	ctx context.Context, filters db.StorageObjectQueryFilter,
+) ([]models.StorageObject, error) {
+	var entries []models.StorageObject
 
 	if err := m.persistence.UseDatabaseInTransaction(
 		ctx, func(dbCtx context.Context, dbClient db.Database) error {
 			var err error
-			entries, err = dbClient.ListArtifacts(
-				dbCtx, db.ArtifactQueryFilter{WorkspaceID: workspaceID},
-			)
+			entries, err = dbClient.ListStorageObjects(dbCtx, filters)
 			if err != nil {
-				return goutils.NewPersistenceError("failed to list artifacts", err, true)
+				return goutils.NewPersistenceError("failed to list storage objects", err, true)
 			}
 			return nil
 		},
@@ -386,100 +540,87 @@ func (m *managerImpl) readArtifactEntries(
 }
 
 /*
-quarantineUnbackedArtifacts flag the artifact entries the store had no object for.
+removeMissingStorageObjects remove the storage object entries the store had no object for.
 
-Each flag is its own transaction so one entry's failure can't roll back another's, and so the
-state write stays atomic with the audit event persistence records alongside it.
+An entry is only ever inserted after its object copy completes, so an object the store does not
+have can only mean it vanished afterward - a data-loss signal rather than routine garbage. The
+entry is removed with `DeleteMissingStorageObject`: the versions that used it stay, with no
+object, as the record of the lost content, and that delete records its own audit event (see
+DESIGN §2.2.1).
+
+Each removal is its own transaction so one entry's failure can't roll back another's, and so
+the delete stays atomic with the audit event persistence records alongside it.
 
 Held to the same grace window the deletions use, per DESIGN §8.2.1 item 3. An entry written
-moments ago is still in flux - its object may be landing as this runs - and quarantine is an
-incident report, not a retryable correction. Only a settled entry makes a claim worth publishing.
+moments ago is still in flux - its object may be landing as this runs - and the removal is an
+incident report, not a retryable correction. Only a settled entry makes a claim worth
+publishing.
+
+An entry can already be gone when its removal runs: another maintenance run at the same time
+deleted it on purpose, or removed it as missing first. Nothing is removed then, and the entry is
+not reported. So content cleaned up on purpose is never reported as lost, and a loss is reported
+once.
 
 	@param ctx context.Context - execution context
 	@param cutoff time.Time - the grace window's trailing edge, the same one the reclamations
 	    were gated on
-	@param unobserved map[string]models.Artifact - the `RECORDED` entries the store never showed
-	@returns the IDs of the entries quarantined
+	@param unobserved map[string]models.StorageObject - the entries the store never showed
+	@returns the IDs of the entries removed
 */
-func (m *managerImpl) quarantineUnbackedArtifacts(
-	ctx context.Context, cutoff time.Time, unobserved map[string]models.Artifact,
+func (m *managerImpl) removeMissingStorageObjects(
+	ctx context.Context, cutoff time.Time, unobserved map[string]models.StorageObject,
 ) ([]string, []error) {
 	logTags := m.GetLogTagsForContext(ctx)
 
-	var flagged []string
+	var removed []string
 	var failures []error
 
 	for _, entry := range unobserved {
-		if !entry.UpdatedAt.Before(cutoff) {
+		if !entry.CreatedAt.Before(cutoff) {
 			continue
 		}
 
+		removedEntry := false
 		if err := m.persistence.UseDatabaseInTransaction(
 			ctx, func(dbCtx context.Context, dbClient db.Database) error {
-				if err := dbClient.MarkArtifactMissingObject(dbCtx, entry.ID); err != nil {
+				var err error
+				removedEntry, err = dbClient.DeleteMissingStorageObject(dbCtx, entry.ID)
+				if err != nil {
 					return goutils.NewPersistenceError(
-						fmt.Sprintf("failed to quarantine artifact %s", entry.ID), err, true,
+						fmt.Sprintf("failed to remove missing storage object %s", entry.ID), err, true,
 					)
 				}
 				return nil
 			},
 		); err != nil {
-			// The entry was deleted between the dump and the flag. An operator purging an
-			// artifact mid-sweep is ordinary, and there is nothing left to quarantine.
-			var notFound goutils.NotFoundError
-			if errors.As(err, &notFound) {
-				log.
-					WithFields(logTags).
-					WithField("artifact", entry.ID).
-					Debug("Artifact deleted before it could be quarantined")
-				continue
-			}
-
 			log.
 				WithError(err).
 				WithFields(logTags).
-				WithField("artifact", entry.ID).
+				WithField("object", entry.ID).
 				WithField("object_key", entry.ObjectKey).
-				Error("Failed to quarantine artifact whose object is gone")
+				Error("Failed to remove storage object whose bytes are gone")
 			failures = append(failures, err)
+			continue
+		}
+
+		if !removedEntry {
+			log.
+				WithFields(logTags).
+				WithField("object", entry.ID).
+				WithField("object_key", entry.ObjectKey).
+				Debug("Skipped storage object whose entry is already gone")
 			continue
 		}
 
 		log.
 			WithFields(logTags).
-			WithField("artifact", entry.ID).
+			WithField("object", entry.ID).
 			WithField("object_key", entry.ObjectKey).
-			Warn("Quarantined artifact whose backing object is gone")
-		flagged = append(flagged, entry.ID)
+			Warn("Removed storage object whose bytes are gone")
+		removed = append(removed, entry.ID)
 	}
 
-	return flagged, failures
-}
-
-/*
-stagingKeyPrefix build the staging key prefix the sweep lists on.
-
-	@param workspaceID *string - optionally, the one workspace to confine the sweep to
-	@returns the object key prefix
-*/
-func (m *managerImpl) stagingKeyPrefix(workspaceID *string) string {
-	if workspaceID != nil {
-		return sweepPrefix(m.storeConfig.Prefix.WorkspaceStagingKeyPrefix(*workspaceID))
-	}
-	return sweepPrefix(m.storeConfig.Prefix.StagingKeyPrefix())
-}
-
-/*
-storeKeyPrefix build the final storage key prefix the reconciliation lists on.
-
-	@param workspaceID *string - optionally, the one workspace to confine the reconciliation to
-	@returns the object key prefix
-*/
-func (m *managerImpl) storeKeyPrefix(workspaceID *string) string {
-	if workspaceID != nil {
-		return sweepPrefix(m.storeConfig.Prefix.WorkspaceStoreKeyPrefix(*workspaceID))
-	}
-	return sweepPrefix(m.storeConfig.Prefix.StoreKeyPrefix())
+	return removed, failures
 }
 
 // sweepPrefix close a key prefix onto a path segment boundary.

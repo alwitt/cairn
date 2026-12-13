@@ -37,9 +37,13 @@ const (
 	routeArtifact          = "/v1/artifacts/{artifactID}"
 	routeArtifactName      = "/v1/artifacts/{artifactID}/name"
 	routeArtifactDesc      = "/v1/artifacts/{artifactID}/description"
+	routeArtifactMaxVer    = "/v1/artifacts/{artifactID}/max-versions"
 	routeArtifactContent   = "/v1/artifacts/{artifactID}/content"
 	routeArtifactLoadVol   = "/v1/artifacts/{artifactID}/load-in-volume"
 	routeArtifactUpdateVol = "/v1/artifacts/{artifactID}/update-from-volume"
+	routeArtifactVersions  = "/v1/artifacts/{artifactID}/versions"
+	routeArtifactVersion   = "/v1/artifacts/{artifactID}/versions/{versionID}"
+	routeArtifactHead      = "/v1/artifacts/{artifactID}/current-version"
 )
 
 // artifactAPIMocks the three collaborators the artifact handler drives. All are bound to `t`, so
@@ -100,17 +104,50 @@ func serveOneArtifactRequest(
 	return respRecorder
 }
 
-// sampleArtifact build an artifact entry of the shape the manager returns.
-func sampleArtifact(workspaceID string, name string) models.Artifact {
-	return models.Artifact{
+// sampleArtifact build an artifact entry of the shape the manager returns: at revision 1, with
+// its HEAD version and the storage object holding the HEAD's bytes.
+func sampleArtifact(workspaceID string, name string) models.ArtifactWithHead {
+	return withHead(models.Artifact{
 		ID:          uuid.NewString(),
 		WorkspaceID: workspaceID,
 		Name:        name,
-		ObjectKey:   fmt.Sprintf("store/%s/%s", workspaceID, uuid.NewString()),
-		MIMEType:    "application/octet-stream",
-		Size:        2048,
-		State:       models.ArtifactStateRecorded,
+		Revision:    1,
+	})
+}
+
+// withHead give an artifact entry a new HEAD version, and the storage object holding that
+// version's bytes. The artifact's HEAD pointer follows.
+func withHead(entry models.Artifact) models.ArtifactWithHead {
+	object := models.StorageObject{
+		ID:        uuid.NewString(),
+		ObjectKey: fmt.Sprintf("store/%s/%s", entry.WorkspaceID, uuid.NewString()),
+		Size:      2048,
+		MIMEType:  "application/octet-stream",
+		Checksum:  "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
 	}
+	head := models.ArtifactVersion{
+		ID:         uuid.NewString(),
+		ArtifactID: entry.ID,
+		ObjectID:   &object.ID,
+	}
+	entry.CurrentVersionID = head.ID
+	return models.ArtifactWithHead{Artifact: entry, Head: head, HeadObject: &object}
+}
+
+// withNewContent the entry a content update returns: a new HEAD version on a new storage
+// object, one revision higher.
+func withNewContent(entry models.ArtifactWithHead) models.ArtifactWithHead {
+	updated := withHead(entry.Artifact)
+	updated.Revision = entry.Revision + 1
+	return updated
+}
+
+// withLostContent the entry of an artifact whose HEAD bytes were lost: the storage object entry
+// is gone, so the HEAD version has no object.
+func withLostContent(entry models.ArtifactWithHead) models.ArtifactWithHead {
+	entry.Head.ObjectID = nil
+	entry.HeadObject = nil
+	return entry
 }
 
 // artifactDBFailure build the error shape an artifact manager DB call produces: the manager's own
@@ -398,7 +435,11 @@ func TestArtifactAPIRegisterArtifact(t *testing.T) {
 		assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
 		assert.Equal(created.ID, parsed.Artifact.ID)
 		assert.Equal(created.Name, parsed.Artifact.Name)
-		assert.Equal(created.ObjectKey, parsed.Artifact.ObjectKey)
+		// The response carries the HEAD version and the storage object holding its bytes.
+		assert.Equal(created.Head.ID, parsed.Artifact.Head.ID)
+		if assert.NotNil(parsed.Artifact.HeadObject) {
+			assert.Equal(created.HeadObject.ObjectKey, parsed.Artifact.HeadObject.ObjectKey)
+		}
 	})
 
 	// Case 1: the name lands in the DB's uniqueness constraint and is user facing, so its
@@ -445,7 +486,7 @@ func TestArtifactAPIRegisterArtifact(t *testing.T) {
 			RegisterNewArtifact(
 				mock.Anything, parent, mock.Anything, mock.Anything, mock.Anything, nil,
 			).
-			Return(models.Artifact{}, artifactMgrFailure(
+			Return(models.ArtifactWithHead{}, artifactMgrFailure(
 				goutils.NewBadInputError("staging key was not issued for this workspace", nil, true),
 			)).
 			Once()
@@ -510,7 +551,7 @@ func TestArtifactAPIRegisterArtifact(t *testing.T) {
 			RegisterNewArtifact(
 				mock.Anything, parent, mock.Anything, mock.Anything, mock.Anything, nil,
 			).
-			Return(models.Artifact{}, artifactDBFailure(
+			Return(models.ArtifactWithHead{}, artifactDBFailure(
 				goutils.NewSQLError("simulated SQL failure", nil, true),
 			)).
 			Once()
@@ -536,15 +577,15 @@ func TestArtifactAPIRegisterArtifact(t *testing.T) {
 func TestArtifactAPIListArtifacts(t *testing.T) {
 	log.SetLevel(log.DebugLevel)
 
-	// The state selection defaults to the live state. An empty selection means "every state" at
-	// the persistence layer, which would surface quarantined entries to a caller that never
-	// asked for them (see DESIGN §7.1).
-	t.Run("state filter defaults to RECORDED", func(t *testing.T) {
+	// The state filter defaults to PRESENT: artifacts whose HEAD has its content. An unset state
+	// means `ANY` at the persistence layer, which would surface lost content to a caller that
+	// never asked for it (see DESIGN §7.1).
+	t.Run("state filter defaults to PRESENT", func(t *testing.T) {
 		assert := assert.New(t)
 		uut, mocks := buildArtifactAPIHandler(assert, t)
 
 		parent := sampleWorkspace("unit-test-workspace")
-		entries := []models.Artifact{
+		entries := []models.ArtifactWithHead{
 			sampleArtifact(parent.ID, "artifact-one"),
 			sampleArtifact(parent.ID, "artifact-two"),
 		}
@@ -557,9 +598,7 @@ func TestArtifactAPIListArtifacts(t *testing.T) {
 			ListWorkspaceArtifacts(
 				mock.Anything,
 				parent,
-				db.ArtifactQueryFilter{
-					ArtifactStates: []models.ArtifactStateENUM{models.ArtifactStateRecorded},
-				},
+				db.ArtifactQueryFilter{HeadObjectState: models.HeadObjectStatePresent},
 				nil,
 			).
 			Return(entries, nil).
@@ -578,10 +617,13 @@ func TestArtifactAPIListArtifacts(t *testing.T) {
 		assert.Len(parsed.Artifacts, 2)
 		assert.Equal(entries[0].ID, parsed.Artifacts[0].ID)
 		assert.Equal(entries[1].Name, parsed.Artifacts[1].Name)
+		// Each entry comes with its HEAD version.
+		assert.Equal(entries[0].Head.ID, parsed.Artifacts[0].Head.ID)
+		assert.Equal(entries[1].Head.ID, parsed.Artifacts[1].Head.ID)
 	})
 
 	// Case 1: every filter reaches the persistence layer in the shape it expects, and an
-	// explicit state selection replaces the default rather than adding to it.
+	// explicit state replaces the default.
 	t.Run("filters translated", func(t *testing.T) {
 		assert := assert.New(t)
 		uut, mocks := buildArtifactAPIHandler(assert, t)
@@ -601,14 +643,12 @@ func TestArtifactAPIListArtifacts(t *testing.T) {
 					CommonListEntryQueryFilter: db.CommonListEntryQueryFilter{
 						Limit: &limit, Offset: &offset,
 					},
-					TargetNames: []string{"artifact-one", "artifact-two"},
-					ArtifactStates: []models.ArtifactStateENUM{
-						models.ArtifactStateRecorded, models.ArtifactStateMissingObject,
-					},
+					TargetNames:     []string{"artifact-one", "artifact-two"},
+					HeadObjectState: models.HeadObjectStateMissing,
 				},
 				nil,
 			).
-			Return([]models.Artifact{}, nil).
+			Return([]models.ArtifactWithHead{}, nil).
 			Once()
 
 		req, err := http.NewRequest(
@@ -616,7 +656,7 @@ func TestArtifactAPIListArtifacts(t *testing.T) {
 			fmt.Sprintf(
 				"/v1/workspaces/%s/artifacts"+
 					"?name=artifact-one&name=artifact-two"+
-					"&state=RECORDED&state=MISSING_OBJECT&limit=10&offset=5",
+					"&state=MISSING&limit=10&offset=5",
 				parent.ID,
 			),
 			nil,
@@ -648,7 +688,27 @@ func TestArtifactAPIListArtifacts(t *testing.T) {
 		assert.Equal(http.StatusBadRequest, respRecorder.Code)
 	})
 
-	// Case 3: an unknown state value is validated by the persistence layer, which reports it as
+	// Case 3: the state filter takes one value. Several are the caller's to fix, and are caught
+	// before any collaborator is reached; a caller asks for both with `ANY`.
+	t.Run("several state values rejected before the manager", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, _ := buildArtifactAPIHandler(assert, t)
+
+		workspaceID := uuid.NewString()
+
+		req, err := http.NewRequest(
+			"GET",
+			fmt.Sprintf("/v1/workspaces/%s/artifacts?state=PRESENT&state=MISSING", workspaceID),
+			nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(uut, routeArtifacts, uut.ListArtifacts, req)
+
+		assert.Equal(http.StatusBadRequest, respRecorder.Code)
+	})
+
+	// Case 4: an unknown state value is validated by the persistence layer, which reports it as
 	// a validation failure rather than silently returning nothing.
 	t.Run("unknown state relayed as bad request", func(t *testing.T) {
 		assert := assert.New(t)
@@ -677,6 +737,28 @@ func TestArtifactAPIListArtifacts(t *testing.T) {
 		respRecorder := serveOneArtifactRequest(uut, routeArtifacts, uut.ListArtifacts, req)
 
 		assert.Equal(http.StatusBadRequest, respRecorder.Code)
+	})
+
+	// Case 5: an unknown workspace is answered before the listing.
+	t.Run("unknown workspace is not found", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		workspaceID := uuid.NewString()
+
+		mocks.workspaces.EXPECT().
+			GetWorkspace(mock.Anything, workspaceID, nil).
+			Return(models.Workspace{}, -1, dbFailure(unknownWorkspace(workspaceID))).
+			Once()
+
+		req, err := http.NewRequest(
+			"GET", fmt.Sprintf("/v1/workspaces/%s/artifacts", workspaceID), nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(uut, routeArtifacts, uut.ListArtifacts, req)
+
+		assert.Equal(http.StatusNotFound, respRecorder.Code)
 	})
 }
 
@@ -864,14 +946,13 @@ func TestArtifactAPIGetArtifact(t *testing.T) {
 		assert.Equal(http.StatusBadRequest, respRecorder.Code)
 	})
 
-	// Case 3: an artifact whose backing object is gone has nothing servable, so the mint is
+	// Case 3: an artifact whose HEAD lost its content has nothing servable, so the mint is
 	// refused rather than the response coming back with the URL quietly missing.
-	t.Run("presign on a quarantined artifact is a conflict", func(t *testing.T) {
+	t.Run("presign on an artifact with lost content is a conflict", func(t *testing.T) {
 		assert := assert.New(t)
 		uut, mocks := buildArtifactAPIHandler(assert, t)
 
-		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
-		entry.State = models.ArtifactStateMissingObject
+		entry := withLostContent(sampleArtifact(uuid.NewString(), "unit-test-artifact"))
 
 		mocks.artifacts.EXPECT().
 			GetArtifact(mock.Anything, entry.ID, nil).
@@ -902,7 +983,7 @@ func TestArtifactAPIGetArtifact(t *testing.T) {
 
 		mocks.artifacts.EXPECT().
 			GetArtifact(mock.Anything, artifactID, nil).
-			Return(models.Artifact{}, artifactDBFailure(unknownArtifact(artifactID))).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact(artifactID))).
 			Once()
 
 		req, err := http.NewRequest("GET", fmt.Sprintf("/v1/artifacts/%s", artifactID), nil)
@@ -961,8 +1042,9 @@ func TestArtifactAPIDeleteArtifact(t *testing.T) {
 func TestArtifactAPIUpdateArtifactName(t *testing.T) {
 	log.SetLevel(log.DebugLevel)
 
-	// A rename is a pure DB update: the object key carries a random suffix rather than the name,
-	// so it comes back untouched (see DESIGN §2.2).
+	// A rename is a pure DB update: it adds no version, and the object key carries a random
+	// suffix rather than the name, so the HEAD and its object come back untouched (see DESIGN
+	// §2.2).
 	t.Run("happy path", func(t *testing.T) {
 		assert := assert.New(t)
 		uut, mocks := buildArtifactAPIHandler(assert, t)
@@ -989,7 +1071,10 @@ func TestArtifactAPIUpdateArtifactName(t *testing.T) {
 		var parsed api.ArtifactEntryResponse
 		assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
 		assert.Equal("new-name", parsed.Artifact.Name)
-		assert.Equal(entry.ObjectKey, parsed.Artifact.ObjectKey)
+		assert.Equal(entry.Head.ID, parsed.Artifact.Head.ID)
+		if assert.NotNil(parsed.Artifact.HeadObject) {
+			assert.Equal(entry.HeadObject.ObjectKey, parsed.Artifact.HeadObject.ObjectKey)
+		}
 	})
 
 	t.Run("missing name parameter rejected", func(t *testing.T) {
@@ -1018,7 +1103,7 @@ func TestArtifactAPIUpdateArtifactName(t *testing.T) {
 
 		mocks.artifacts.EXPECT().
 			RenameArtifact(mock.Anything, artifactID, "has space", nil).
-			Return(models.Artifact{}, artifactDBFailure(
+			Return(models.ArtifactWithHead{}, artifactDBFailure(
 				goutils.NewValidationError("invalid artifact name", nil, true),
 			)).
 			Once()
@@ -1043,7 +1128,7 @@ func TestArtifactAPIUpdateArtifactName(t *testing.T) {
 
 		mocks.artifacts.EXPECT().
 			RenameArtifact(mock.Anything, artifactID, "new-name", nil).
-			Return(models.Artifact{}, artifactDBFailure(unknownArtifact(artifactID))).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact(artifactID))).
 			Once()
 
 		req, err := http.NewRequest(
@@ -1131,7 +1216,7 @@ func TestArtifactAPIUpdateArtifactDescription(t *testing.T) {
 
 		mocks.artifacts.EXPECT().
 			UpdateArtifactDescription(mock.Anything, artifactID, &description, nil).
-			Return(models.Artifact{}, artifactDBFailure(unknownArtifact(artifactID))).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact(artifactID))).
 			Once()
 
 		req, err := http.NewRequest(
@@ -1161,8 +1246,7 @@ func TestArtifactAPIUpdateArtifactContent(t *testing.T) {
 
 		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
 		stagingKey := fmt.Sprintf("staging/%s/%s", entry.WorkspaceID, uuid.NewString())
-		updated := entry
-		updated.ObjectKey = fmt.Sprintf("store/%s/%s", entry.WorkspaceID, uuid.NewString())
+		updated := withNewContent(entry)
 
 		mocks.artifacts.EXPECT().
 			GetArtifact(mock.Anything, entry.ID, nil).
@@ -1187,9 +1271,11 @@ func TestArtifactAPIUpdateArtifactContent(t *testing.T) {
 		assert.Equal(http.StatusOK, respRecorder.Code)
 		var parsed api.ArtifactEntryResponse
 		assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
-		// The content always lands on a NEW final key, so the entry comes back repointed.
-		assert.Equal(updated.ObjectKey, parsed.Artifact.ObjectKey)
-		assert.NotEqual(entry.ObjectKey, parsed.Artifact.ObjectKey)
+		// The content always lands as a NEW HEAD version, so the entry comes back with the new
+		// HEAD and one revision higher.
+		assert.Equal(updated.Head.ID, parsed.Artifact.Head.ID)
+		assert.NotEqual(entry.Head.ID, parsed.Artifact.Head.ID)
+		assert.Equal(updated.Revision, parsed.Artifact.Revision)
 	})
 
 	t.Run("missing staging key rejected before the manager", func(t *testing.T) {
@@ -1218,7 +1304,7 @@ func TestArtifactAPIUpdateArtifactContent(t *testing.T) {
 
 		mocks.artifacts.EXPECT().
 			GetArtifact(mock.Anything, artifactID, nil).
-			Return(models.Artifact{}, artifactDBFailure(unknownArtifact(artifactID))).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact(artifactID))).
 			Once()
 
 		req, err := http.NewRequest(
@@ -1235,6 +1321,40 @@ func TestArtifactAPIUpdateArtifactContent(t *testing.T) {
 		)
 
 		assert.Equal(http.StatusNotFound, respRecorder.Code)
+	})
+
+	// The manager refuses a staging key that was not issued for the artifact's workspace, and
+	// the refusal comes back as a bad request.
+	t.Run("manager refusal relayed as bad request", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+		stagingKey := "staging/some-other-workspace/object"
+
+		mocks.artifacts.EXPECT().
+			GetArtifact(mock.Anything, entry.ID, nil).
+			Return(entry, nil).
+			Once()
+		mocks.artifacts.EXPECT().
+			UpdateArtifactContent(mock.Anything, entry, stagingKey, nil).
+			Return(models.ArtifactWithHead{}, artifactMgrFailure(
+				goutils.NewBadInputError("staging key was not issued for this workspace", nil, true),
+			)).
+			Once()
+
+		req, err := http.NewRequest(
+			"PUT",
+			fmt.Sprintf("/v1/artifacts/%s/content", entry.ID),
+			jsonBody(assert, api.UpdateArtifactContentRequest{StagingObjectKey: stagingKey}),
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactContent, uut.UpdateArtifactContent, req,
+		)
+
+		assert.Equal(http.StatusBadRequest, respRecorder.Code)
 	})
 }
 
@@ -1299,7 +1419,7 @@ func TestArtifactAPISaveArtifactFromVolume(t *testing.T) {
 			UploadArtifact(
 				mock.Anything, parent, "/etc/passwd", mock.Anything, mock.Anything, nil,
 			).
-			Return(models.Artifact{}, artifactOpFailure(
+			Return(models.ArtifactWithHead{}, artifactOpFailure(
 				goutils.NewBadInputError("path is outside the workspace volume", nil, true),
 			)).
 			Once()
@@ -1336,7 +1456,7 @@ func TestArtifactAPISaveArtifactFromVolume(t *testing.T) {
 			UploadArtifact(
 				mock.Anything, parent, mock.Anything, mock.Anything, mock.Anything, nil,
 			).
-			Return(models.Artifact{}, artifactOpFailure(
+			Return(models.ArtifactWithHead{}, artifactOpFailure(
 				goutils.NewBadInputError("workspace has no runtime volume", nil, true),
 			)).
 			Once()
@@ -1385,6 +1505,34 @@ func TestArtifactAPISaveArtifactFromVolume(t *testing.T) {
 
 		assert.Equal(http.StatusNotFound, respRecorder.Code)
 	})
+
+	// Parameters that fail validation are answered before the workspace lookup.
+	t.Run("invalid parameters rejected before the workspace lookup", func(t *testing.T) {
+		for name, params := range map[string]api.ArtifactFromVolumeRequest{
+			"missing source path": {Name: "unit-test"},
+			"invalid name": {
+				SourcePath: models.WorkspaceMountPath + "/report.json", Name: "has spaces",
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				assert := assert.New(t)
+				uut, _ := buildArtifactAPIHandler(assert, t)
+
+				req, err := http.NewRequest(
+					"POST",
+					fmt.Sprintf("/v1/workspaces/%s/artifact-from-volume", uuid.NewString()),
+					jsonBody(assert, params),
+				)
+				assert.Nil(err)
+
+				respRecorder := serveOneArtifactRequest(
+					uut, routeArtifactFromVol, uut.SaveArtifactFromVolume, req,
+				)
+
+				assert.Equal(http.StatusBadRequest, respRecorder.Code)
+			})
+		}
+	})
 }
 
 // TestArtifactAPIUpdateArtifactFromVolume validates replacing content from a volume file.
@@ -1392,8 +1540,8 @@ func TestArtifactAPIUpdateArtifactFromVolume(t *testing.T) {
 	log.SetLevel(log.DebugLevel)
 
 	// The operator needs both halves, and the parent comes from the entry rather than the
-	// caller: the artifact supplies the row that gets rewritten, its workspace the volume that
-	// gets mounted and read.
+	// caller: the artifact supplies the entry that gets a new version, its workspace the volume
+	// that gets mounted and read.
 	t.Run("happy path resolves artifact then workspace", func(t *testing.T) {
 		assert := assert.New(t)
 		uut, mocks := buildArtifactAPIHandler(assert, t)
@@ -1402,8 +1550,7 @@ func TestArtifactAPIUpdateArtifactFromVolume(t *testing.T) {
 		parent.VolumeState = models.WorkspaceVolumeStateReady
 		entry := sampleArtifact(parent.ID, "unit-test-artifact")
 		sourcePath := models.WorkspaceMountPath + "/results/report.json"
-		updated := entry
-		updated.ObjectKey = fmt.Sprintf("store/%s/%s", parent.ID, uuid.NewString())
+		updated := withNewContent(entry)
 
 		mocks.artifacts.EXPECT().
 			GetArtifact(mock.Anything, entry.ID, nil).
@@ -1432,22 +1579,23 @@ func TestArtifactAPIUpdateArtifactFromVolume(t *testing.T) {
 		assert.Equal(http.StatusOK, respRecorder.Code)
 		var parsed api.ArtifactEntryResponse
 		assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
-		assert.Equal(updated.ObjectKey, parsed.Artifact.ObjectKey)
+		// The content lands as a new HEAD version.
+		assert.Equal(updated.Head.ID, parsed.Artifact.Head.ID)
+		assert.NotEqual(entry.Head.ID, parsed.Artifact.Head.ID)
+		assert.Equal(updated.Revision, parsed.Artifact.Revision)
 	})
 
-	// A quarantined artifact is a legitimate target - re-uploading its content is how one is
-	// repaired - so there is no state gate on this path.
-	t.Run("quarantined artifact is a legitimate target", func(t *testing.T) {
+	// An artifact whose HEAD lost its content is a legitimate target - uploading new content is
+	// how one is repaired - so there is no state gate on this path.
+	t.Run("artifact with lost content is a legitimate target", func(t *testing.T) {
 		assert := assert.New(t)
 		uut, mocks := buildArtifactAPIHandler(assert, t)
 
 		parent := sampleWorkspace("unit-test-workspace")
 		parent.VolumeState = models.WorkspaceVolumeStateReady
-		entry := sampleArtifact(parent.ID, "unit-test-artifact")
-		entry.State = models.ArtifactStateMissingObject
+		entry := withLostContent(sampleArtifact(parent.ID, "unit-test-artifact"))
 		sourcePath := models.WorkspaceMountPath + "/report.json"
-		repaired := entry
-		repaired.State = models.ArtifactStateRecorded
+		repaired := withNewContent(entry)
 
 		mocks.artifacts.EXPECT().
 			GetArtifact(mock.Anything, entry.ID, nil).
@@ -1476,7 +1624,7 @@ func TestArtifactAPIUpdateArtifactFromVolume(t *testing.T) {
 		assert.Equal(http.StatusOK, respRecorder.Code)
 		var parsed api.ArtifactEntryResponse
 		assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
-		assert.Equal(models.ArtifactStateRecorded, parsed.Artifact.State)
+		assert.Equal(models.HeadObjectStatePresent, parsed.Artifact.HeadObjectState())
 	})
 
 	// An unknown artifact never reaches the workspace lookup, let alone a container run.
@@ -1488,7 +1636,7 @@ func TestArtifactAPIUpdateArtifactFromVolume(t *testing.T) {
 
 		mocks.artifacts.EXPECT().
 			GetArtifact(mock.Anything, artifactID, nil).
-			Return(models.Artifact{}, artifactDBFailure(unknownArtifact(artifactID))).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact(artifactID))).
 			Once()
 
 		req, err := http.NewRequest(
@@ -1527,7 +1675,7 @@ func TestArtifactAPIUpdateArtifactFromVolume(t *testing.T) {
 			Once()
 		mocks.operator.EXPECT().
 			UpdateArtifact(mock.Anything, parent, entry, mock.Anything, nil).
-			Return(models.Artifact{}, artifactOpFailure(
+			Return(models.ArtifactWithHead{}, artifactOpFailure(
 				goutils.NewBadInputError("source file not found", nil, true),
 			)).
 			Once()
@@ -1546,6 +1694,56 @@ func TestArtifactAPIUpdateArtifactFromVolume(t *testing.T) {
 		)
 
 		assert.Equal(http.StatusBadRequest, respRecorder.Code)
+	})
+
+	t.Run("missing source path rejected before the artifact lookup", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, _ := buildArtifactAPIHandler(assert, t)
+
+		req, err := http.NewRequest(
+			"POST",
+			fmt.Sprintf("/v1/artifacts/%s/update-from-volume", uuid.NewString()),
+			jsonBody(assert, api.UpdateArtifactFromVolumeRequest{}),
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactUpdateVol, uut.UpdateArtifactFromVolume, req,
+		)
+
+		assert.Equal(http.StatusBadRequest, respRecorder.Code)
+	})
+
+	// The artifact resolves, but its workspace is gone. The operator is never reached.
+	t.Run("unknown workspace is not found", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+
+		mocks.artifacts.EXPECT().
+			GetArtifact(mock.Anything, entry.ID, nil).
+			Return(entry, nil).
+			Once()
+		mocks.workspaces.EXPECT().
+			GetWorkspace(mock.Anything, entry.WorkspaceID, nil).
+			Return(models.Workspace{}, -1, dbFailure(unknownWorkspace(entry.WorkspaceID))).
+			Once()
+
+		req, err := http.NewRequest(
+			"POST",
+			fmt.Sprintf("/v1/artifacts/%s/update-from-volume", entry.ID),
+			jsonBody(assert, api.UpdateArtifactFromVolumeRequest{
+				SourcePath: models.WorkspaceMountPath + "/report.json",
+			}),
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactUpdateVol, uut.UpdateArtifactFromVolume, req,
+		)
+
+		assert.Equal(http.StatusNotFound, respRecorder.Code)
 	})
 }
 
@@ -1656,7 +1854,7 @@ func TestArtifactAPILoadArtifactInVolume(t *testing.T) {
 
 		mocks.artifacts.EXPECT().
 			GetArtifact(mock.Anything, artifactID, nil).
-			Return(models.Artifact{}, artifactDBFailure(unknownArtifact(artifactID))).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact(artifactID))).
 			Once()
 
 		req, err := http.NewRequest(
@@ -1674,4 +1872,706 @@ func TestArtifactAPILoadArtifactInVolume(t *testing.T) {
 
 		assert.Equal(http.StatusNotFound, respRecorder.Code)
 	})
+
+	// The artifact resolves, but its workspace is gone. The operator is never reached.
+	t.Run("unknown workspace is not found", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+
+		mocks.artifacts.EXPECT().
+			GetArtifact(mock.Anything, entry.ID, nil).
+			Return(entry, nil).
+			Once()
+		mocks.workspaces.EXPECT().
+			GetWorkspace(mock.Anything, entry.WorkspaceID, nil).
+			Return(models.Workspace{}, -1, dbFailure(unknownWorkspace(entry.WorkspaceID))).
+			Once()
+
+		req, err := http.NewRequest(
+			"POST",
+			fmt.Sprintf("/v1/artifacts/%s/load-in-volume", entry.ID),
+			jsonBody(assert, api.LoadArtifactInVolumeRequest{
+				TargetPath: models.WorkspaceMountPath + "/report.json",
+			}),
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactLoadVol, uut.LoadArtifactInVolume, req,
+		)
+
+		assert.Equal(http.StatusNotFound, respRecorder.Code)
+	})
+}
+
+// TestArtifactAPIUpdateArtifactMaxVersions validates setting and removing an artifact's version
+// limit.
+func TestArtifactAPIUpdateArtifactMaxVersions(t *testing.T) {
+	log.SetLevel(log.DebugLevel)
+
+	t.Run("sets the limit", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+		maxVersions := 3
+		updated := entry
+		updated.MaxVersions = &maxVersions
+
+		mocks.artifacts.EXPECT().
+			UpdateArtifactVersionLimit(mock.Anything, entry.ID, &maxVersions, nil).
+			Return(updated, nil).
+			Once()
+
+		req, err := http.NewRequest(
+			"PUT", fmt.Sprintf("/v1/artifacts/%s/max-versions?max=3", entry.ID), nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactMaxVer, uut.UpdateArtifactMaxVersions, req,
+		)
+
+		assert.Equal(http.StatusOK, respRecorder.Code)
+		var parsed api.ArtifactEntryResponse
+		assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
+		if assert.NotNil(parsed.Artifact.MaxVersions) {
+			assert.Equal(maxVersions, *parsed.Artifact.MaxVersions)
+		}
+	})
+
+	// Without a limit, every version is kept: there is no deployment default.
+	t.Run("no max removes the limit", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		for _, query := range []string{"", "?max="} {
+			entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+
+			mocks.artifacts.EXPECT().
+				UpdateArtifactVersionLimit(mock.Anything, entry.ID, (*int)(nil), nil).
+				Return(entry, nil).
+				Once()
+
+			req, err := http.NewRequest(
+				"PUT", fmt.Sprintf("/v1/artifacts/%s/max-versions%s", entry.ID, query), nil,
+			)
+			assert.Nil(err)
+
+			respRecorder := serveOneArtifactRequest(
+				uut, routeArtifactMaxVer, uut.UpdateArtifactMaxVersions, req,
+			)
+
+			assert.Equal(http.StatusOK, respRecorder.Code, "query '%s'", query)
+			var parsed api.ArtifactEntryResponse
+			assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
+			assert.Nil(parsed.Artifact.MaxVersions)
+		}
+	})
+
+	t.Run("malformed max rejected before the manager", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, _ := buildArtifactAPIHandler(assert, t)
+
+		for _, value := range []string{"not-a-number", "0", "-1"} {
+			req, err := http.NewRequest(
+				"PUT",
+				fmt.Sprintf("/v1/artifacts/%s/max-versions?max=%s", uuid.NewString(), value),
+				nil,
+			)
+			assert.Nil(err)
+
+			respRecorder := serveOneArtifactRequest(
+				uut, routeArtifactMaxVer, uut.UpdateArtifactMaxVersions, req,
+			)
+
+			assert.Equal(
+				http.StatusBadRequest, respRecorder.Code, "max '%s' should be rejected", value,
+			)
+		}
+	})
+
+	t.Run("unknown artifact is not found", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		artifactID := uuid.NewString()
+
+		mocks.artifacts.EXPECT().
+			UpdateArtifactVersionLimit(mock.Anything, artifactID, mock.Anything, nil).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact(artifactID))).
+			Once()
+
+		req, err := http.NewRequest(
+			"PUT", fmt.Sprintf("/v1/artifacts/%s/max-versions?max=2", artifactID), nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactMaxVer, uut.UpdateArtifactMaxVersions, req,
+		)
+
+		assert.Equal(http.StatusNotFound, respRecorder.Code)
+	})
+}
+
+// ======================================================================================
+// Artifact versions
+
+// sampleVersion build a version of an artifact, of the shape the manager returns: with the
+// storage object holding its bytes.
+func sampleVersion(entry models.ArtifactWithHead) models.ArtifactVersionWithObject {
+	head := withHead(entry.Artifact)
+	return models.ArtifactVersionWithObject{ArtifactVersion: head.Head, Object: head.HeadObject}
+}
+
+// withLostVersionContent the entry of a version whose bytes were lost: the storage object entry
+// is gone, so the version has no object.
+func withLostVersionContent(
+	version models.ArtifactVersionWithObject,
+) models.ArtifactVersionWithObject {
+	version.ObjectID = nil
+	version.Object = nil
+	return version
+}
+
+// TestArtifactAPIListArtifactVersions validates listing an artifact's versions.
+func TestArtifactAPIListArtifactVersions(t *testing.T) {
+	log.SetLevel(log.DebugLevel)
+
+	// The state filter defaults to ANY: a version history is most useful complete, and a
+	// version whose bytes were lost shows with no object (see DESIGN §7.1).
+	t.Run("state filter defaults to ANY", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+		versions := []models.ArtifactVersionWithObject{
+			withLostVersionContent(sampleVersion(entry)),
+			{ArtifactVersion: entry.Head, Object: entry.HeadObject},
+		}
+
+		mocks.artifacts.EXPECT().
+			ListArtifactVersions(
+				mock.Anything,
+				entry.ID,
+				db.ArtifactVersionQueryFilter{ObjectState: models.HeadObjectStateAny},
+				nil,
+			).
+			Return(entry, versions, nil).
+			Once()
+
+		req, err := http.NewRequest(
+			"GET", fmt.Sprintf("/v1/artifacts/%s/versions", entry.ID), nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactVersions, uut.ListArtifactVersions, req,
+		)
+
+		assert.Equal(http.StatusOK, respRecorder.Code)
+		var parsed api.ArtifactVersionListResponse
+		assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
+		// The response names the HEAD version.
+		assert.Equal(entry.CurrentVersionID, parsed.HeadVersionID)
+		if assert.Len(parsed.Versions, 2) {
+			assert.Equal(versions[0].ID, parsed.Versions[0].ID)
+			assert.Nil(parsed.Versions[0].Object)
+			assert.Equal(entry.Head.ID, parsed.Versions[1].ID)
+			// Each version reports its object's checksum.
+			if assert.NotNil(parsed.Versions[1].Object) {
+				assert.Equal(entry.HeadObject.Checksum, parsed.Versions[1].Object.Checksum)
+			}
+		}
+	})
+
+	// Every filter reaches the manager in the shape it expects, and an explicit state replaces
+	// the default.
+	t.Run("filters translated", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+		limit, offset := 10, 5
+
+		mocks.artifacts.EXPECT().
+			ListArtifactVersions(
+				mock.Anything,
+				entry.ID,
+				db.ArtifactVersionQueryFilter{
+					CommonListEntryQueryFilter: db.CommonListEntryQueryFilter{
+						Limit: &limit, Offset: &offset,
+					},
+					ObjectState: models.HeadObjectStateMissing,
+				},
+				nil,
+			).
+			Return(entry, []models.ArtifactVersionWithObject{}, nil).
+			Once()
+
+		req, err := http.NewRequest(
+			"GET",
+			fmt.Sprintf("/v1/artifacts/%s/versions?state=MISSING&limit=10&offset=5", entry.ID),
+			nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactVersions, uut.ListArtifactVersions, req,
+		)
+
+		assert.Equal(http.StatusOK, respRecorder.Code)
+	})
+
+	// A malformed query is the caller's to fix, and is caught before the manager is reached.
+	t.Run("malformed query rejected before the manager", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, _ := buildArtifactAPIHandler(assert, t)
+
+		for _, query := range []string{
+			"offset=not-a-number", "limit=not-a-number", "state=PRESENT&state=MISSING",
+		} {
+			req, err := http.NewRequest(
+				"GET", fmt.Sprintf("/v1/artifacts/%s/versions?%s", uuid.NewString(), query), nil,
+			)
+			assert.Nil(err)
+
+			respRecorder := serveOneArtifactRequest(
+				uut, routeArtifactVersions, uut.ListArtifactVersions, req,
+			)
+
+			assert.Equal(
+				http.StatusBadRequest, respRecorder.Code, "query '%s' should be rejected", query,
+			)
+		}
+	})
+
+	t.Run("unknown artifact is not found", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		artifactID := uuid.NewString()
+
+		mocks.artifacts.EXPECT().
+			ListArtifactVersions(mock.Anything, artifactID, mock.Anything, nil).
+			Return(
+				models.ArtifactWithHead{}, nil, artifactDBFailure(unknownArtifact(artifactID)),
+			).
+			Once()
+
+		req, err := http.NewRequest(
+			"GET", fmt.Sprintf("/v1/artifacts/%s/versions", artifactID), nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactVersions, uut.ListArtifactVersions, req,
+		)
+
+		assert.Equal(http.StatusNotFound, respRecorder.Code)
+	})
+}
+
+// TestArtifactAPIGetArtifactVersion validates fetching one version, with and without a GET URL.
+func TestArtifactAPIGetArtifactVersion(t *testing.T) {
+	log.SetLevel(log.DebugLevel)
+
+	// Without the flag no URL is minted at all - the mock is bound to `t`, so an unarranged
+	// GenerateGetURLForVersion call would fail this case.
+	t.Run("no presign mints no URL", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+		version := sampleVersion(entry)
+
+		mocks.artifacts.EXPECT().
+			GetArtifactVersion(mock.Anything, entry.ID, version.ID, nil).
+			Return(version, nil).
+			Once()
+
+		req, err := http.NewRequest(
+			"GET", fmt.Sprintf("/v1/artifacts/%s/versions/%s", entry.ID, version.ID), nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactVersion, uut.GetArtifactVersion, req,
+		)
+
+		assert.Equal(http.StatusOK, respRecorder.Code)
+		var parsed api.ArtifactVersionDetailResponse
+		assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
+		assert.Equal(version.ID, parsed.Version.ID)
+		assert.Equal(entry.ID, parsed.Version.ArtifactID)
+		if assert.NotNil(parsed.Version.Object) {
+			assert.Equal(version.Object.Checksum, parsed.Version.Object.Checksum)
+		}
+		assert.Nil(parsed.GetURL)
+	})
+
+	// The same TTL rules as an artifact fetch: a shorter lifetime is honoured as asked.
+	t.Run("presign mints a URL with the requested ttl", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+		version := sampleVersion(entry)
+		getURL := "https://unit-test.object.store/version?signature=abc"
+
+		mocks.artifacts.EXPECT().
+			GetArtifactVersion(mock.Anything, entry.ID, version.ID, nil).
+			Return(version, nil).
+			Once()
+		mocks.artifacts.EXPECT().
+			GenerateGetURLForVersion(mock.Anything, version, time.Second*30).
+			Return(getURL, nil).
+			Once()
+
+		req, err := http.NewRequest(
+			"GET",
+			fmt.Sprintf("/v1/artifacts/%s/versions/%s?presign&ttl=30", entry.ID, version.ID),
+			nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactVersion, uut.GetArtifactVersion, req,
+		)
+
+		assert.Equal(http.StatusOK, respRecorder.Code)
+		var parsed api.ArtifactVersionDetailResponse
+		assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
+		if assert.NotNil(parsed.GetURL) {
+			assert.Equal(getURL, *parsed.GetURL)
+		}
+	})
+
+	t.Run("malformed presign or ttl rejected before the manager", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, _ := buildArtifactAPIHandler(assert, t)
+
+		for _, query := range []string{
+			"presign=maybe", "presign&ttl=not-a-number", "presign&ttl=0", "presign&ttl=-30",
+		} {
+			req, err := http.NewRequest(
+				"GET",
+				fmt.Sprintf(
+					"/v1/artifacts/%s/versions/%s?%s", uuid.NewString(), uuid.NewString(), query,
+				),
+				nil,
+			)
+			assert.Nil(err)
+
+			respRecorder := serveOneArtifactRequest(
+				uut, routeArtifactVersion, uut.GetArtifactVersion, req,
+			)
+
+			assert.Equal(
+				http.StatusBadRequest, respRecorder.Code, "query '%s' should be rejected", query,
+			)
+		}
+	})
+
+	// A version whose bytes were lost has nothing servable, so the mint is refused rather than
+	// the response coming back with the URL quietly missing.
+	t.Run("presign on a version with lost content is a conflict", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+		version := withLostVersionContent(sampleVersion(entry))
+
+		mocks.artifacts.EXPECT().
+			GetArtifactVersion(mock.Anything, entry.ID, version.ID, nil).
+			Return(version, nil).
+			Once()
+		mocks.artifacts.EXPECT().
+			GenerateGetURLForVersion(mock.Anything, version, mock.Anything).
+			Return("", artifactMgrFailure(
+				goutils.NewConsistencyError("no servable object", nil, true),
+			)).
+			Once()
+
+		req, err := http.NewRequest(
+			"GET",
+			fmt.Sprintf("/v1/artifacts/%s/versions/%s?presign=true", entry.ID, version.ID),
+			nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactVersion, uut.GetArtifactVersion, req,
+		)
+
+		assert.Equal(http.StatusConflict, respRecorder.Code)
+	})
+
+	// The manager reports a version of another artifact as not found.
+	t.Run("version of another artifact is not found", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		artifactID := uuid.NewString()
+		versionID := uuid.NewString()
+
+		mocks.artifacts.EXPECT().
+			GetArtifactVersion(mock.Anything, artifactID, versionID, nil).
+			Return(models.ArtifactVersionWithObject{}, artifactMgrFailure(
+				goutils.NewNotFoundError("artifact has no such version", nil, true),
+			)).
+			Once()
+
+		req, err := http.NewRequest(
+			"GET", fmt.Sprintf("/v1/artifacts/%s/versions/%s", artifactID, versionID), nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactVersion, uut.GetArtifactVersion, req,
+		)
+
+		assert.Equal(http.StatusNotFound, respRecorder.Code)
+	})
+}
+
+// TestArtifactAPIMoveArtifactHead validates moving an artifact's HEAD to another version.
+func TestArtifactAPIMoveArtifactHead(t *testing.T) {
+	log.SetLevel(log.DebugLevel)
+
+	// Without a revision the move is unguarded, and the response is the moved artifact.
+	t.Run("moves HEAD without a revision", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+		target := sampleVersion(entry)
+		moved := entry
+		moved.CurrentVersionID = target.ID
+		moved.Revision = entry.Revision + 1
+		moved.Head = target.ArtifactVersion
+		moved.HeadObject = target.Object
+
+		mocks.artifacts.EXPECT().
+			MoveArtifactHead(mock.Anything, entry.ID, target.ID, (*int64)(nil), nil).
+			Return(moved, nil).
+			Once()
+
+		req, err := http.NewRequest(
+			"PUT",
+			fmt.Sprintf("/v1/artifacts/%s/current-version?version=%s", entry.ID, target.ID),
+			nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactHead, uut.MoveArtifactHead, req,
+		)
+
+		assert.Equal(http.StatusOK, respRecorder.Code)
+		var parsed api.ArtifactEntryResponse
+		assert.Nil(json.Unmarshal(respRecorder.Body.Bytes(), &parsed))
+		assert.Equal(target.ID, parsed.Artifact.CurrentVersionID)
+		assert.Equal(target.ID, parsed.Artifact.Head.ID)
+		assert.Equal(moved.Revision, parsed.Artifact.Revision)
+	})
+
+	t.Run("passes the expected revision through", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, mocks := buildArtifactAPIHandler(assert, t)
+
+		entry := sampleArtifact(uuid.NewString(), "unit-test-artifact")
+		target := sampleVersion(entry)
+
+		mocks.artifacts.EXPECT().
+			MoveArtifactHead(
+				mock.Anything, entry.ID, target.ID,
+				mock.MatchedBy(func(got *int64) bool { return got != nil && *got == 4 }),
+				nil,
+			).
+			Return(entry, nil).
+			Once()
+
+		req, err := http.NewRequest(
+			"PUT",
+			fmt.Sprintf(
+				"/v1/artifacts/%s/current-version?version=%s&revision=4", entry.ID, target.ID,
+			),
+			nil,
+		)
+		assert.Nil(err)
+
+		respRecorder := serveOneArtifactRequest(
+			uut, routeArtifactHead, uut.MoveArtifactHead, req,
+		)
+
+		assert.Equal(http.StatusOK, respRecorder.Code)
+	})
+
+	t.Run("malformed query rejected before the manager", func(t *testing.T) {
+		assert := assert.New(t)
+		uut, _ := buildArtifactAPIHandler(assert, t)
+
+		for _, query := range []string{
+			"", "version=", fmt.Sprintf("version=%s&revision=not-a-number", uuid.NewString()),
+		} {
+			req, err := http.NewRequest(
+				"PUT",
+				fmt.Sprintf("/v1/artifacts/%s/current-version?%s", uuid.NewString(), query),
+				nil,
+			)
+			assert.Nil(err)
+
+			respRecorder := serveOneArtifactRequest(
+				uut, routeArtifactHead, uut.MoveArtifactHead, req,
+			)
+
+			assert.Equal(
+				http.StatusBadRequest, respRecorder.Code, "query '%s' should be rejected", query,
+			)
+		}
+	})
+
+	// Each refusal from the layers below maps to the status that describes it.
+	t.Run("refusals map to their status", func(t *testing.T) {
+		for name, test := range map[string]struct {
+			refusal error
+			status  int
+		}{
+			"another artifact's version": {
+				refusal: artifactDBFailure(
+					goutils.NewNotFoundError("artifact has no such version", nil, true),
+				),
+				status: http.StatusNotFound,
+			},
+			"version with lost content": {
+				refusal: artifactDBFailure(
+					goutils.NewConsistencyError("version lost its bytes", nil, true),
+				),
+				status: http.StatusConflict,
+			},
+			"revision conflict": {
+				refusal: artifactDBFailure(models.NewArtifactRevisionConflictError(
+					"artifact is at revision 3, not 2", nil, true,
+				)),
+				status: http.StatusConflict,
+			},
+			"invalid revision": {
+				refusal: artifactDBFailure(
+					goutils.NewValidationError("revisions start at 1", nil, true),
+				),
+				status: http.StatusBadRequest,
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				assert := assert.New(t)
+				uut, mocks := buildArtifactAPIHandler(assert, t)
+
+				artifactID := uuid.NewString()
+				versionID := uuid.NewString()
+
+				mocks.artifacts.EXPECT().
+					MoveArtifactHead(mock.Anything, artifactID, versionID, mock.Anything, nil).
+					Return(models.ArtifactWithHead{}, test.refusal).
+					Once()
+
+				req, err := http.NewRequest(
+					"PUT",
+					fmt.Sprintf(
+						"/v1/artifacts/%s/current-version?version=%s&revision=2",
+						artifactID, versionID,
+					),
+					nil,
+				)
+				assert.Nil(err)
+
+				respRecorder := serveOneArtifactRequest(
+					uut, routeArtifactHead, uut.MoveArtifactHead, req,
+				)
+
+				assert.Equal(test.status, respRecorder.Code)
+			})
+		}
+	})
+}
+
+// TestArtifactAPIRejectsBadBody validates that every artifact endpoint reading a JSON body
+// answers a missing, empty or broken one with a bad request. The mocks have no calls set up, so
+// the case also checks that nothing past the body check is reached.
+func TestArtifactAPIRejectsBadBody(t *testing.T) {
+	log.SetLevel(log.DebugLevel)
+
+	workspaceID := uuid.NewString()
+	artifactID := uuid.NewString()
+
+	for name, endpoint := range map[string]struct {
+		method  string
+		pattern string
+		path    string
+		handler func(api.ArtifactAPIHandler, http.ResponseWriter, *http.Request)
+	}{
+		"new staging upload": {
+			method:  "POST",
+			pattern: routeNewStaging,
+			path:    fmt.Sprintf("/v1/workspaces/%s/new-staging", workspaceID),
+			handler: api.ArtifactAPIHandler.NewStagingUpload,
+		},
+		"register artifact": {
+			method:  "POST",
+			pattern: routeArtifacts,
+			path:    fmt.Sprintf("/v1/workspaces/%s/artifacts", workspaceID),
+			handler: api.ArtifactAPIHandler.RegisterArtifact,
+		},
+		"save artifact from volume": {
+			method:  "POST",
+			pattern: routeArtifactFromVol,
+			path:    fmt.Sprintf("/v1/workspaces/%s/artifact-from-volume", workspaceID),
+			handler: api.ArtifactAPIHandler.SaveArtifactFromVolume,
+		},
+		"update artifact description": {
+			method:  "PUT",
+			pattern: routeArtifactDesc,
+			path:    fmt.Sprintf("/v1/artifacts/%s/description", artifactID),
+			handler: api.ArtifactAPIHandler.UpdateArtifactDescription,
+		},
+		"update artifact content": {
+			method:  "PUT",
+			pattern: routeArtifactContent,
+			path:    fmt.Sprintf("/v1/artifacts/%s/content", artifactID),
+			handler: api.ArtifactAPIHandler.UpdateArtifactContent,
+		},
+		"update artifact from volume": {
+			method:  "POST",
+			pattern: routeArtifactUpdateVol,
+			path:    fmt.Sprintf("/v1/artifacts/%s/update-from-volume", artifactID),
+			handler: api.ArtifactAPIHandler.UpdateArtifactFromVolume,
+		},
+		"load artifact in volume": {
+			method:  "POST",
+			pattern: routeArtifactLoadVol,
+			path:    fmt.Sprintf("/v1/artifacts/%s/load-in-volume", artifactID),
+			handler: api.ArtifactAPIHandler.LoadArtifactInVolume,
+		},
+	} {
+		for bodyName, body := range badRequestBodies() {
+			t.Run(name+" with "+bodyName, func(t *testing.T) {
+				assert := assert.New(t)
+				uut, _ := buildArtifactAPIHandler(assert, t)
+
+				req, err := http.NewRequest(endpoint.method, endpoint.path, body)
+				assert.Nil(err)
+
+				respRecorder := serveOneArtifactRequest(
+					uut, endpoint.pattern, func(w http.ResponseWriter, r *http.Request) {
+						endpoint.handler(uut, w, r)
+					}, req,
+				)
+
+				assert.Equal(http.StatusBadRequest, respRecorder.Code)
+			})
+		}
+	}
 }

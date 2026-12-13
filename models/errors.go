@@ -61,6 +61,55 @@ func NewArtifactRevisionConflictError(
 }
 
 // ======================================================================================
+// Storage Object Error
+
+// StorageObjectExistsError a new storage object entry was refused because an entry with the
+// same checksum already exists.
+//
+// The checksum is the de-dup key, so this is not a failure the caller should give up on: the
+// content is already stored, and the caller can look up the existing entry by checksum and use
+// it instead. The refused insert leaves the transaction usable, so that lookup can run in the
+// same transaction. Its core is a `goutils.ConsistencyError`, so `errors.As` against either
+// type finds it.
+type StorageObjectExistsError struct{ goutils.BaseError }
+
+var _ error = *new(StorageObjectExistsError)
+
+// NewStorageObjectExistsError build a StorageObjectExistsError, optionally capturing the call
+// stack.
+func NewStorageObjectExistsError(
+	message string, core error, getCallStack bool,
+) StorageObjectExistsError {
+	base := goutils.BaseError{Name: "StorageObjectExistsError", Message: message, Core: core}
+	if getCallStack {
+		base.Stack = goutils.GetCallStack(1)
+	}
+	return StorageObjectExistsError{BaseError: base}
+}
+
+// StorageObjectInUseError a storage object entry was not deleted because an artifact version
+// still points at it.
+//
+// Raised by the routine delete the object reaper uses. Deleting the entry anyway would set the
+// version's object to NULL and so empty it, which is only right when the bytes are really gone.
+// Its core is a `goutils.ConsistencyError`, so `errors.As` against either type finds it.
+type StorageObjectInUseError struct{ goutils.BaseError }
+
+var _ error = *new(StorageObjectInUseError)
+
+// NewStorageObjectInUseError build a StorageObjectInUseError, optionally capturing the call
+// stack.
+func NewStorageObjectInUseError(
+	message string, core error, getCallStack bool,
+) StorageObjectInUseError {
+	base := goutils.BaseError{Name: "StorageObjectInUseError", Message: message, Core: core}
+	if getCallStack {
+		base.Stack = goutils.GetCallStack(1)
+	}
+	return StorageObjectInUseError{BaseError: base}
+}
+
+// ======================================================================================
 // Artifact Operator Error
 
 // ArtifactOperatorError encountered error operating the artifact operator.

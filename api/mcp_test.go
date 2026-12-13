@@ -29,22 +29,21 @@ func mcpSampleWorkspace(name string, state models.WorkspaceVolumeStateENUM) mode
 }
 
 // mcpSampleArtifact build an artifact entry with every field an agent must NOT be shown
-// populated, for the same reason as mcpSampleWorkspace. The parent workspace is taken from the
-// caller so a fixture actually belongs to the workspace a tool fetched it from.
-func mcpSampleArtifact(workspaceID string, name string, description *string) models.Artifact {
-	return models.Artifact{
+// populated, for the same reason as mcpSampleWorkspace: its HEAD version and the storage object
+// holding the HEAD's bytes included. The parent workspace is taken from the caller so a fixture
+// actually belongs to the workspace a tool fetched it from.
+func mcpSampleArtifact(
+	workspaceID string, name string, description *string,
+) models.ArtifactWithHead {
+	return withHead(models.Artifact{
 		ID:          uuid.NewString(),
 		WorkspaceID: workspaceID,
 		Name:        name,
 		Description: description,
-		ObjectKey:   "store/01JQ/01JR",
-		MIMEType:    "application/octet-stream",
-		Size:        4096,
-		State:       models.ArtifactStateRecorded,
 		Revision:    3,
 		CreatedAt:   time.Date(2026, time.March, 14, 9, 26, 53, 0, time.UTC),
 		UpdatedAt:   time.Date(2026, time.May, 9, 17, 11, 2, 0, time.UTC),
-	}
+	})
 }
 
 // marshalToMap round-trip a value through JSON into a generic map, which is what the tool
@@ -137,20 +136,21 @@ func TestNewMCPListWorkspacesResp(t *testing.T) {
 }
 
 // TestNewMCPListArtifactsResp validates the list_artifacts projection. The object key is the
-// field that matters most here: it is the object store address of the artifact's content, and
-// an agent has no business holding it (see DESIGN §3, §5.1).
+// field that matters most here: it sits in the HEAD's storage object, it is the object store
+// address of the artifact's content, and an agent has no business holding it (see DESIGN §3,
+// §5.1).
 func TestNewMCPListArtifactsResp(t *testing.T) {
-	// Case 1: every entry is projected, in the order given.
+	// Case 1: every entry is projected, in the order given, and its state says whether its
+	// HEAD still has its content.
 	t.Run("projects each artifact in order", func(t *testing.T) {
 		assert := assert.New(t)
 
 		description := "artifact description"
 		workspaceID := uuid.NewString()
-		artifacts := []models.Artifact{
+		artifacts := []models.ArtifactWithHead{
 			mcpSampleArtifact(workspaceID, "first-artifact", &description),
-			mcpSampleArtifact(workspaceID, "second-artifact", nil),
+			withLostContent(mcpSampleArtifact(workspaceID, "second-artifact", nil)),
 		}
-		artifacts[1].State = models.ArtifactStateMissingObject
 
 		response := api.NewMCPListArtifactsResp(artifacts)
 
@@ -158,10 +158,12 @@ func TestNewMCPListArtifactsResp(t *testing.T) {
 		for idx, entry := range response.Artifacts {
 			assert.Equal(artifacts[idx].Name, entry.Name)
 			assert.Equal(artifacts[idx].Description, entry.Description)
-			assert.Equal(artifacts[idx].State, entry.State)
+			assert.Equal(artifacts[idx].HeadObjectState(), entry.State)
 			assert.Equal(artifacts[idx].Revision, entry.Revision)
 			assert.Equal(artifacts[idx].UpdatedAt, entry.UpdatedAt)
 		}
+		assert.Equal(models.HeadObjectStatePresent, response.Artifacts[0].State)
+		assert.Equal(models.HeadObjectStateMissing, response.Artifacts[1].State)
 
 		listing, ok := marshalToMap(t, response)["artifacts"].([]interface{})
 		assert.True(ok)
@@ -172,8 +174,11 @@ func TestNewMCPListArtifactsResp(t *testing.T) {
 		for _, field := range []string{"name", "description", "state", "revision", "updated_at"} {
 			assert.Contains(first, field)
 		}
-		// Neither the entry ID nor the object key backing its content.
-		for _, field := range []string{"id", "workspace_id", "object_key", "size", "mime_type"} {
+		// Neither the entry ID, nor its HEAD version, nor the storage object backing its content.
+		for _, field := range []string{
+			"id", "workspace_id", "current_version_id", "max_versions",
+			"head", "head_object", "object_key", "size", "mime_type", "checksum",
+		} {
 			assert.NotContains(first, field)
 		}
 	})
@@ -185,7 +190,7 @@ func TestNewMCPListArtifactsResp(t *testing.T) {
 		assert := assert.New(t)
 
 		response := api.NewMCPListArtifactsResp(
-			[]models.Artifact{mcpSampleArtifact(uuid.NewString(), "no-description", nil)},
+			[]models.ArtifactWithHead{mcpSampleArtifact(uuid.NewString(), "no-description", nil)},
 		)
 		assert.Nil(response.Artifacts[0].Description)
 
@@ -201,7 +206,7 @@ func TestNewMCPListArtifactsResp(t *testing.T) {
 	t.Run("marshals an empty listing as an array", func(t *testing.T) {
 		assert := assert.New(t)
 
-		for _, empty := range [][]models.Artifact{nil, {}} {
+		for _, empty := range [][]models.ArtifactWithHead{nil, {}} {
 			raw, err := json.Marshal(api.NewMCPListArtifactsResp(empty))
 			assert.Nil(err)
 			assert.JSONEq(`{"artifacts":[]}`, string(raw))
@@ -269,32 +274,30 @@ func TestNewMCPReadTextArtifactResp(t *testing.T) {
 }
 
 // TestMCPListArtifactsParamsToQueryFilter validates the artifact listing projection onto the
-// persistence query filter. The state default is the load-bearing part: an empty selection
-// means "every state" at the persistence layer, so leaving it empty would show an agent the
-// quarantined entries it never asked about (see DESIGN §7.1).
+// persistence query filter. The state default is the load-bearing part: an unset state means
+// `ANY` at the persistence layer, so leaving it unset would show an agent the lost content it
+// never asked about (see DESIGN §7.1).
 func TestMCPListArtifactsParamsToQueryFilter(t *testing.T) {
-	// Case 1: no state selection defaults to RECORDED only.
-	t.Run("defaults the state selection to RECORDED", func(t *testing.T) {
+	// Case 1: no state defaults to PRESENT.
+	t.Run("defaults the state to PRESENT", func(t *testing.T) {
 		assert := assert.New(t)
 
 		filters := api.MCPListArtifactsParams{WorkspaceName: "unit-test-ws"}.ToQueryFilter()
 
-		assert.Equal([]models.ArtifactStateENUM{models.ArtifactStateRecorded}, filters.ArtifactStates)
+		assert.Equal(models.HeadObjectStatePresent, filters.HeadObjectState)
 	})
 
-	// Case 2: an explicit selection is passed through untouched, including one naming both
-	// states - which is how a caller asks for everything, there being only two.
-	t.Run("passes an explicit state selection through", func(t *testing.T) {
+	// Case 2: an explicit state is passed through untouched, including `ANY` - which is how a
+	// caller asks for everything.
+	t.Run("passes an explicit state through", func(t *testing.T) {
 		assert := assert.New(t)
 
-		requested := []models.ArtifactStateENUM{
-			models.ArtifactStateRecorded, models.ArtifactStateMissingObject,
-		}
+		requested := models.HeadObjectStateAny
 		filters := api.MCPListArtifactsParams{
-			WorkspaceName: "unit-test-ws", States: requested,
+			WorkspaceName: "unit-test-ws", State: &requested,
 		}.ToQueryFilter()
 
-		assert.Equal(requested, filters.ArtifactStates)
+		assert.Equal(models.HeadObjectStateAny, filters.HeadObjectState)
 	})
 
 	// Case 3: the remaining listing options are carried across, and the parent workspace is
@@ -316,15 +319,14 @@ func TestMCPListArtifactsParamsToQueryFilter(t *testing.T) {
 		assert.Equal(&limit, filters.Limit)
 		assert.Equal(&offset, filters.Offset)
 		assert.Nil(filters.WorkspaceID)
-		// Neither of the ID addressed selectors the agent facing params deliberately omit.
+		// Not the ID addressed selector the agent facing params deliberately omit.
 		assert.Nil(filters.TargetIDs)
-		assert.Nil(filters.ObjectKeys)
 	})
 }
 
 // TestMCPListWorkspacesParamsToQueryFilter validates the workspace listing projection. Unlike
-// the artifact listing it applies no state default: a workspace has no quarantine state to keep
-// out of an agent's way, so an unfiltered listing is the right answer to an unfiltered request.
+// the artifact listing it applies no state default: a workspace has no lost content to keep out
+// of an agent's way, so an unfiltered listing is the right answer to an unfiltered request.
 func TestMCPListWorkspacesParamsToQueryFilter(t *testing.T) {
 	// Case 1: no volume state selection stays empty, which the persistence layer reads as
 	// "every state".

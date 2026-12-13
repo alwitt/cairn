@@ -42,22 +42,22 @@ func (_m *Manager) EXPECT() *Manager_Expecter {
 }
 
 // CreateTextArtifact provides a mock function for the type Manager
-func (_mock *Manager) CreateTextArtifact(ctx context.Context, workspace models.Workspace, content string, name string, description *string, activeSession db.Database) (models.Artifact, error) {
+func (_mock *Manager) CreateTextArtifact(ctx context.Context, workspace models.Workspace, content string, name string, description *string, activeSession db.Database) (models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, workspace, content, name, description, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for CreateTextArtifact")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) (models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) (models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, workspace, content, name, description, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, workspace, content, name, description, activeSession)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Workspace, string, string, *string, db.Database) error); ok {
 		r1 = returnFunc(ctx, workspace, content, name, description, activeSession)
@@ -121,12 +121,12 @@ func (_c *Manager_CreateTextArtifact_Call) Run(run func(ctx context.Context, wor
 	return _c
 }
 
-func (_c *Manager_CreateTextArtifact_Call) Return(artifact models.Artifact, err error) *Manager_CreateTextArtifact_Call {
-	_c.Call.Return(artifact, err)
+func (_c *Manager_CreateTextArtifact_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Manager_CreateTextArtifact_Call {
+	_c.Call.Return(artifactWithHead, err)
 	return _c
 }
 
-func (_c *Manager_CreateTextArtifact_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, content string, name string, description *string, activeSession db.Database) (models.Artifact, error)) *Manager_CreateTextArtifact_Call {
+func (_c *Manager_CreateTextArtifact_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, content string, name string, description *string, activeSession db.Database) (models.ArtifactWithHead, error)) *Manager_CreateTextArtifact_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -195,22 +195,22 @@ func (_c *Manager_DeleteArtifact_Call) RunAndReturn(run func(ctx context.Context
 }
 
 // EditTextArtifact provides a mock function for the type Manager
-func (_mock *Manager) EditTextArtifact(ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64) (models.Artifact, error) {
+func (_mock *Manager) EditTextArtifact(ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64) (models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, artifactID, edits, baseRevision)
 
 	if len(ret) == 0 {
 		panic("no return value specified for EditTextArtifact")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []models.TextEdit, *int64) (models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []models.TextEdit, *int64) (models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, artifactID, edits, baseRevision)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []models.TextEdit, *int64) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []models.TextEdit, *int64) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, artifactID, edits, baseRevision)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, string, []models.TextEdit, *int64) error); ok {
 		r1 = returnFunc(ctx, artifactID, edits, baseRevision)
@@ -262,18 +262,18 @@ func (_c *Manager_EditTextArtifact_Call) Run(run func(ctx context.Context, artif
 	return _c
 }
 
-func (_c *Manager_EditTextArtifact_Call) Return(artifact models.Artifact, err error) *Manager_EditTextArtifact_Call {
-	_c.Call.Return(artifact, err)
+func (_c *Manager_EditTextArtifact_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Manager_EditTextArtifact_Call {
+	_c.Call.Return(artifactWithHead, err)
 	return _c
 }
 
-func (_c *Manager_EditTextArtifact_Call) RunAndReturn(run func(ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64) (models.Artifact, error)) *Manager_EditTextArtifact_Call {
+func (_c *Manager_EditTextArtifact_Call) RunAndReturn(run func(ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64) (models.ArtifactWithHead, error)) *Manager_EditTextArtifact_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // GenerateGetURLForArtifact provides a mock function for the type Manager
-func (_mock *Manager) GenerateGetURLForArtifact(ctx context.Context, artifact models.Artifact, ttl time.Duration) (string, error) {
+func (_mock *Manager) GenerateGetURLForArtifact(ctx context.Context, artifact models.ArtifactWithHead, ttl time.Duration) (string, error) {
 	ret := _mock.Called(ctx, artifact, ttl)
 
 	if len(ret) == 0 {
@@ -282,15 +282,15 @@ func (_mock *Manager) GenerateGetURLForArtifact(ctx context.Context, artifact mo
 
 	var r0 string
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Artifact, time.Duration) (string, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.ArtifactWithHead, time.Duration) (string, error)); ok {
 		return returnFunc(ctx, artifact, ttl)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Artifact, time.Duration) string); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.ArtifactWithHead, time.Duration) string); ok {
 		r0 = returnFunc(ctx, artifact, ttl)
 	} else {
 		r0 = ret.Get(0).(string)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Artifact, time.Duration) error); ok {
+	if returnFunc, ok := ret.Get(1).(func(context.Context, models.ArtifactWithHead, time.Duration) error); ok {
 		r1 = returnFunc(ctx, artifact, ttl)
 	} else {
 		r1 = ret.Error(1)
@@ -305,21 +305,21 @@ type Manager_GenerateGetURLForArtifact_Call struct {
 
 // GenerateGetURLForArtifact is a helper method to define mock.On call
 //   - ctx context.Context
-//   - artifact models.Artifact
+//   - artifact models.ArtifactWithHead
 //   - ttl time.Duration
 func (_e *Manager_Expecter) GenerateGetURLForArtifact(ctx interface{}, artifact interface{}, ttl interface{}) *Manager_GenerateGetURLForArtifact_Call {
 	return &Manager_GenerateGetURLForArtifact_Call{Call: _e.mock.On("GenerateGetURLForArtifact", ctx, artifact, ttl)}
 }
 
-func (_c *Manager_GenerateGetURLForArtifact_Call) Run(run func(ctx context.Context, artifact models.Artifact, ttl time.Duration)) *Manager_GenerateGetURLForArtifact_Call {
+func (_c *Manager_GenerateGetURLForArtifact_Call) Run(run func(ctx context.Context, artifact models.ArtifactWithHead, ttl time.Duration)) *Manager_GenerateGetURLForArtifact_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 models.Artifact
+		var arg1 models.ArtifactWithHead
 		if args[1] != nil {
-			arg1 = args[1].(models.Artifact)
+			arg1 = args[1].(models.ArtifactWithHead)
 		}
 		var arg2 time.Duration
 		if args[2] != nil {
@@ -339,28 +339,100 @@ func (_c *Manager_GenerateGetURLForArtifact_Call) Return(s string, err error) *M
 	return _c
 }
 
-func (_c *Manager_GenerateGetURLForArtifact_Call) RunAndReturn(run func(ctx context.Context, artifact models.Artifact, ttl time.Duration) (string, error)) *Manager_GenerateGetURLForArtifact_Call {
+func (_c *Manager_GenerateGetURLForArtifact_Call) RunAndReturn(run func(ctx context.Context, artifact models.ArtifactWithHead, ttl time.Duration) (string, error)) *Manager_GenerateGetURLForArtifact_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GenerateGetURLForVersion provides a mock function for the type Manager
+func (_mock *Manager) GenerateGetURLForVersion(ctx context.Context, version models.ArtifactVersionWithObject, ttl time.Duration) (string, error) {
+	ret := _mock.Called(ctx, version, ttl)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GenerateGetURLForVersion")
+	}
+
+	var r0 string
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.ArtifactVersionWithObject, time.Duration) (string, error)); ok {
+		return returnFunc(ctx, version, ttl)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.ArtifactVersionWithObject, time.Duration) string); ok {
+		r0 = returnFunc(ctx, version, ttl)
+	} else {
+		r0 = ret.Get(0).(string)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, models.ArtifactVersionWithObject, time.Duration) error); ok {
+		r1 = returnFunc(ctx, version, ttl)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Manager_GenerateGetURLForVersion_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GenerateGetURLForVersion'
+type Manager_GenerateGetURLForVersion_Call struct {
+	*mock.Call
+}
+
+// GenerateGetURLForVersion is a helper method to define mock.On call
+//   - ctx context.Context
+//   - version models.ArtifactVersionWithObject
+//   - ttl time.Duration
+func (_e *Manager_Expecter) GenerateGetURLForVersion(ctx interface{}, version interface{}, ttl interface{}) *Manager_GenerateGetURLForVersion_Call {
+	return &Manager_GenerateGetURLForVersion_Call{Call: _e.mock.On("GenerateGetURLForVersion", ctx, version, ttl)}
+}
+
+func (_c *Manager_GenerateGetURLForVersion_Call) Run(run func(ctx context.Context, version models.ArtifactVersionWithObject, ttl time.Duration)) *Manager_GenerateGetURLForVersion_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 models.ArtifactVersionWithObject
+		if args[1] != nil {
+			arg1 = args[1].(models.ArtifactVersionWithObject)
+		}
+		var arg2 time.Duration
+		if args[2] != nil {
+			arg2 = args[2].(time.Duration)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *Manager_GenerateGetURLForVersion_Call) Return(s string, err error) *Manager_GenerateGetURLForVersion_Call {
+	_c.Call.Return(s, err)
+	return _c
+}
+
+func (_c *Manager_GenerateGetURLForVersion_Call) RunAndReturn(run func(ctx context.Context, version models.ArtifactVersionWithObject, ttl time.Duration) (string, error)) *Manager_GenerateGetURLForVersion_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // GetArtifact provides a mock function for the type Manager
-func (_mock *Manager) GetArtifact(ctx context.Context, artifactID string, activeSession db.Database) (models.Artifact, error) {
+func (_mock *Manager) GetArtifact(ctx context.Context, artifactID string, activeSession db.Database) (models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, artifactID, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for GetArtifact")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, db.Database) (models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, db.Database) (models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, artifactID, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, db.Database) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, db.Database) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, artifactID, activeSession)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, string, db.Database) error); ok {
 		r1 = returnFunc(ctx, artifactID, activeSession)
@@ -406,33 +478,33 @@ func (_c *Manager_GetArtifact_Call) Run(run func(ctx context.Context, artifactID
 	return _c
 }
 
-func (_c *Manager_GetArtifact_Call) Return(artifact models.Artifact, err error) *Manager_GetArtifact_Call {
-	_c.Call.Return(artifact, err)
+func (_c *Manager_GetArtifact_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Manager_GetArtifact_Call {
+	_c.Call.Return(artifactWithHead, err)
 	return _c
 }
 
-func (_c *Manager_GetArtifact_Call) RunAndReturn(run func(ctx context.Context, artifactID string, activeSession db.Database) (models.Artifact, error)) *Manager_GetArtifact_Call {
+func (_c *Manager_GetArtifact_Call) RunAndReturn(run func(ctx context.Context, artifactID string, activeSession db.Database) (models.ArtifactWithHead, error)) *Manager_GetArtifact_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // GetArtifactByName provides a mock function for the type Manager
-func (_mock *Manager) GetArtifactByName(ctx context.Context, workspace models.Workspace, name string, activeSession db.Database) (models.Artifact, error) {
+func (_mock *Manager) GetArtifactByName(ctx context.Context, workspace models.Workspace, name string, activeSession db.Database) (models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, workspace, name, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for GetArtifactByName")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, db.Database) (models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, db.Database) (models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, workspace, name, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, db.Database) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, db.Database) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, workspace, name, activeSession)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Workspace, string, db.Database) error); ok {
 		r1 = returnFunc(ctx, workspace, name, activeSession)
@@ -484,12 +556,12 @@ func (_c *Manager_GetArtifactByName_Call) Run(run func(ctx context.Context, work
 	return _c
 }
 
-func (_c *Manager_GetArtifactByName_Call) Return(artifact models.Artifact, err error) *Manager_GetArtifactByName_Call {
-	_c.Call.Return(artifact, err)
+func (_c *Manager_GetArtifactByName_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Manager_GetArtifactByName_Call {
+	_c.Call.Return(artifactWithHead, err)
 	return _c
 }
 
-func (_c *Manager_GetArtifactByName_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, name string, activeSession db.Database) (models.Artifact, error)) *Manager_GetArtifactByName_Call {
+func (_c *Manager_GetArtifactByName_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, name string, activeSession db.Database) (models.ArtifactWithHead, error)) *Manager_GetArtifactByName_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -578,24 +650,262 @@ func (_c *Manager_GetArtifactStagingPutURL_Call) RunAndReturn(run func(ctx conte
 	return _c
 }
 
+// GetArtifactVersion provides a mock function for the type Manager
+func (_mock *Manager) GetArtifactVersion(ctx context.Context, artifactID string, versionID string, activeSession db.Database) (models.ArtifactVersionWithObject, error) {
+	ret := _mock.Called(ctx, artifactID, versionID, activeSession)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetArtifactVersion")
+	}
+
+	var r0 models.ArtifactVersionWithObject
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, db.Database) (models.ArtifactVersionWithObject, error)); ok {
+		return returnFunc(ctx, artifactID, versionID, activeSession)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, db.Database) models.ArtifactVersionWithObject); ok {
+		r0 = returnFunc(ctx, artifactID, versionID, activeSession)
+	} else {
+		r0 = ret.Get(0).(models.ArtifactVersionWithObject)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, db.Database) error); ok {
+		r1 = returnFunc(ctx, artifactID, versionID, activeSession)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Manager_GetArtifactVersion_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetArtifactVersion'
+type Manager_GetArtifactVersion_Call struct {
+	*mock.Call
+}
+
+// GetArtifactVersion is a helper method to define mock.On call
+//   - ctx context.Context
+//   - artifactID string
+//   - versionID string
+//   - activeSession db.Database
+func (_e *Manager_Expecter) GetArtifactVersion(ctx interface{}, artifactID interface{}, versionID interface{}, activeSession interface{}) *Manager_GetArtifactVersion_Call {
+	return &Manager_GetArtifactVersion_Call{Call: _e.mock.On("GetArtifactVersion", ctx, artifactID, versionID, activeSession)}
+}
+
+func (_c *Manager_GetArtifactVersion_Call) Run(run func(ctx context.Context, artifactID string, versionID string, activeSession db.Database)) *Manager_GetArtifactVersion_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 db.Database
+		if args[3] != nil {
+			arg3 = args[3].(db.Database)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *Manager_GetArtifactVersion_Call) Return(artifactVersionWithObject models.ArtifactVersionWithObject, err error) *Manager_GetArtifactVersion_Call {
+	_c.Call.Return(artifactVersionWithObject, err)
+	return _c
+}
+
+func (_c *Manager_GetArtifactVersion_Call) RunAndReturn(run func(ctx context.Context, artifactID string, versionID string, activeSession db.Database) (models.ArtifactVersionWithObject, error)) *Manager_GetArtifactVersion_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListArtifactVersions provides a mock function for the type Manager
+func (_mock *Manager) ListArtifactVersions(ctx context.Context, artifactID string, filters db.ArtifactVersionQueryFilter, activeSession db.Database) (models.ArtifactWithHead, []models.ArtifactVersionWithObject, error) {
+	ret := _mock.Called(ctx, artifactID, filters, activeSession)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListArtifactVersions")
+	}
+
+	var r0 models.ArtifactWithHead
+	var r1 []models.ArtifactVersionWithObject
+	var r2 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, db.ArtifactVersionQueryFilter, db.Database) (models.ArtifactWithHead, []models.ArtifactVersionWithObject, error)); ok {
+		return returnFunc(ctx, artifactID, filters, activeSession)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, db.ArtifactVersionQueryFilter, db.Database) models.ArtifactWithHead); ok {
+		r0 = returnFunc(ctx, artifactID, filters, activeSession)
+	} else {
+		r0 = ret.Get(0).(models.ArtifactWithHead)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, db.ArtifactVersionQueryFilter, db.Database) []models.ArtifactVersionWithObject); ok {
+		r1 = returnFunc(ctx, artifactID, filters, activeSession)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).([]models.ArtifactVersionWithObject)
+		}
+	}
+	if returnFunc, ok := ret.Get(2).(func(context.Context, string, db.ArtifactVersionQueryFilter, db.Database) error); ok {
+		r2 = returnFunc(ctx, artifactID, filters, activeSession)
+	} else {
+		r2 = ret.Error(2)
+	}
+	return r0, r1, r2
+}
+
+// Manager_ListArtifactVersions_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListArtifactVersions'
+type Manager_ListArtifactVersions_Call struct {
+	*mock.Call
+}
+
+// ListArtifactVersions is a helper method to define mock.On call
+//   - ctx context.Context
+//   - artifactID string
+//   - filters db.ArtifactVersionQueryFilter
+//   - activeSession db.Database
+func (_e *Manager_Expecter) ListArtifactVersions(ctx interface{}, artifactID interface{}, filters interface{}, activeSession interface{}) *Manager_ListArtifactVersions_Call {
+	return &Manager_ListArtifactVersions_Call{Call: _e.mock.On("ListArtifactVersions", ctx, artifactID, filters, activeSession)}
+}
+
+func (_c *Manager_ListArtifactVersions_Call) Run(run func(ctx context.Context, artifactID string, filters db.ArtifactVersionQueryFilter, activeSession db.Database)) *Manager_ListArtifactVersions_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 db.ArtifactVersionQueryFilter
+		if args[2] != nil {
+			arg2 = args[2].(db.ArtifactVersionQueryFilter)
+		}
+		var arg3 db.Database
+		if args[3] != nil {
+			arg3 = args[3].(db.Database)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *Manager_ListArtifactVersions_Call) Return(artifactWithHead models.ArtifactWithHead, artifactVersionWithObjects []models.ArtifactVersionWithObject, err error) *Manager_ListArtifactVersions_Call {
+	_c.Call.Return(artifactWithHead, artifactVersionWithObjects, err)
+	return _c
+}
+
+func (_c *Manager_ListArtifactVersions_Call) RunAndReturn(run func(ctx context.Context, artifactID string, filters db.ArtifactVersionQueryFilter, activeSession db.Database) (models.ArtifactWithHead, []models.ArtifactVersionWithObject, error)) *Manager_ListArtifactVersions_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListStorageObjects provides a mock function for the type Manager
+func (_mock *Manager) ListStorageObjects(ctx context.Context, filters db.StorageObjectQueryFilter, activeSession db.Database) ([]models.StorageObject, error) {
+	ret := _mock.Called(ctx, filters, activeSession)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListStorageObjects")
+	}
+
+	var r0 []models.StorageObject
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.StorageObjectQueryFilter, db.Database) ([]models.StorageObject, error)); ok {
+		return returnFunc(ctx, filters, activeSession)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.StorageObjectQueryFilter, db.Database) []models.StorageObject); ok {
+		r0 = returnFunc(ctx, filters, activeSession)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]models.StorageObject)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, db.StorageObjectQueryFilter, db.Database) error); ok {
+		r1 = returnFunc(ctx, filters, activeSession)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Manager_ListStorageObjects_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListStorageObjects'
+type Manager_ListStorageObjects_Call struct {
+	*mock.Call
+}
+
+// ListStorageObjects is a helper method to define mock.On call
+//   - ctx context.Context
+//   - filters db.StorageObjectQueryFilter
+//   - activeSession db.Database
+func (_e *Manager_Expecter) ListStorageObjects(ctx interface{}, filters interface{}, activeSession interface{}) *Manager_ListStorageObjects_Call {
+	return &Manager_ListStorageObjects_Call{Call: _e.mock.On("ListStorageObjects", ctx, filters, activeSession)}
+}
+
+func (_c *Manager_ListStorageObjects_Call) Run(run func(ctx context.Context, filters db.StorageObjectQueryFilter, activeSession db.Database)) *Manager_ListStorageObjects_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 db.StorageObjectQueryFilter
+		if args[1] != nil {
+			arg1 = args[1].(db.StorageObjectQueryFilter)
+		}
+		var arg2 db.Database
+		if args[2] != nil {
+			arg2 = args[2].(db.Database)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *Manager_ListStorageObjects_Call) Return(storageObjects []models.StorageObject, err error) *Manager_ListStorageObjects_Call {
+	_c.Call.Return(storageObjects, err)
+	return _c
+}
+
+func (_c *Manager_ListStorageObjects_Call) RunAndReturn(run func(ctx context.Context, filters db.StorageObjectQueryFilter, activeSession db.Database) ([]models.StorageObject, error)) *Manager_ListStorageObjects_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListWorkspaceArtifacts provides a mock function for the type Manager
-func (_mock *Manager) ListWorkspaceArtifacts(ctx context.Context, workspace models.Workspace, filters db.ArtifactQueryFilter, activeSession db.Database) ([]models.Artifact, error) {
+func (_mock *Manager) ListWorkspaceArtifacts(ctx context.Context, workspace models.Workspace, filters db.ArtifactQueryFilter, activeSession db.Database) ([]models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, workspace, filters, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ListWorkspaceArtifacts")
 	}
 
-	var r0 []models.Artifact
+	var r0 []models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, db.ArtifactQueryFilter, db.Database) ([]models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, db.ArtifactQueryFilter, db.Database) ([]models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, workspace, filters, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, db.ArtifactQueryFilter, db.Database) []models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, db.ArtifactQueryFilter, db.Database) []models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, workspace, filters, activeSession)
 	} else {
 		if ret.Get(0) != nil {
-			r0 = ret.Get(0).([]models.Artifact)
+			r0 = ret.Get(0).([]models.ArtifactWithHead)
 		}
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Workspace, db.ArtifactQueryFilter, db.Database) error); ok {
@@ -648,18 +958,102 @@ func (_c *Manager_ListWorkspaceArtifacts_Call) Run(run func(ctx context.Context,
 	return _c
 }
 
-func (_c *Manager_ListWorkspaceArtifacts_Call) Return(artifacts []models.Artifact, err error) *Manager_ListWorkspaceArtifacts_Call {
-	_c.Call.Return(artifacts, err)
+func (_c *Manager_ListWorkspaceArtifacts_Call) Return(artifactWithHeads []models.ArtifactWithHead, err error) *Manager_ListWorkspaceArtifacts_Call {
+	_c.Call.Return(artifactWithHeads, err)
 	return _c
 }
 
-func (_c *Manager_ListWorkspaceArtifacts_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, filters db.ArtifactQueryFilter, activeSession db.Database) ([]models.Artifact, error)) *Manager_ListWorkspaceArtifacts_Call {
+func (_c *Manager_ListWorkspaceArtifacts_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, filters db.ArtifactQueryFilter, activeSession db.Database) ([]models.ArtifactWithHead, error)) *Manager_ListWorkspaceArtifacts_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// MoveArtifactHead provides a mock function for the type Manager
+func (_mock *Manager) MoveArtifactHead(ctx context.Context, artifactID string, versionID string, expectedRevision *int64, activeSession db.Database) (models.ArtifactWithHead, error) {
+	ret := _mock.Called(ctx, artifactID, versionID, expectedRevision, activeSession)
+
+	if len(ret) == 0 {
+		panic("no return value specified for MoveArtifactHead")
+	}
+
+	var r0 models.ArtifactWithHead
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, *int64, db.Database) (models.ArtifactWithHead, error)); ok {
+		return returnFunc(ctx, artifactID, versionID, expectedRevision, activeSession)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, *int64, db.Database) models.ArtifactWithHead); ok {
+		r0 = returnFunc(ctx, artifactID, versionID, expectedRevision, activeSession)
+	} else {
+		r0 = ret.Get(0).(models.ArtifactWithHead)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, *int64, db.Database) error); ok {
+		r1 = returnFunc(ctx, artifactID, versionID, expectedRevision, activeSession)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Manager_MoveArtifactHead_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'MoveArtifactHead'
+type Manager_MoveArtifactHead_Call struct {
+	*mock.Call
+}
+
+// MoveArtifactHead is a helper method to define mock.On call
+//   - ctx context.Context
+//   - artifactID string
+//   - versionID string
+//   - expectedRevision *int64
+//   - activeSession db.Database
+func (_e *Manager_Expecter) MoveArtifactHead(ctx interface{}, artifactID interface{}, versionID interface{}, expectedRevision interface{}, activeSession interface{}) *Manager_MoveArtifactHead_Call {
+	return &Manager_MoveArtifactHead_Call{Call: _e.mock.On("MoveArtifactHead", ctx, artifactID, versionID, expectedRevision, activeSession)}
+}
+
+func (_c *Manager_MoveArtifactHead_Call) Run(run func(ctx context.Context, artifactID string, versionID string, expectedRevision *int64, activeSession db.Database)) *Manager_MoveArtifactHead_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 *int64
+		if args[3] != nil {
+			arg3 = args[3].(*int64)
+		}
+		var arg4 db.Database
+		if args[4] != nil {
+			arg4 = args[4].(db.Database)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4,
+		)
+	})
+	return _c
+}
+
+func (_c *Manager_MoveArtifactHead_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Manager_MoveArtifactHead_Call {
+	_c.Call.Return(artifactWithHead, err)
+	return _c
+}
+
+func (_c *Manager_MoveArtifactHead_Call) RunAndReturn(run func(ctx context.Context, artifactID string, versionID string, expectedRevision *int64, activeSession db.Database) (models.ArtifactWithHead, error)) *Manager_MoveArtifactHead_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // ReadTextArtifactContent provides a mock function for the type Manager
-func (_mock *Manager) ReadTextArtifactContent(ctx context.Context, artifact1 models.Artifact, offset int, limit *int) (artifact.TextArtifactContent, error) {
+func (_mock *Manager) ReadTextArtifactContent(ctx context.Context, artifact1 models.ArtifactWithHead, offset int, limit *int) (artifact.TextArtifactContent, error) {
 	ret := _mock.Called(ctx, artifact1, offset, limit)
 
 	if len(ret) == 0 {
@@ -668,15 +1062,15 @@ func (_mock *Manager) ReadTextArtifactContent(ctx context.Context, artifact1 mod
 
 	var r0 artifact.TextArtifactContent
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Artifact, int, *int) (artifact.TextArtifactContent, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.ArtifactWithHead, int, *int) (artifact.TextArtifactContent, error)); ok {
 		return returnFunc(ctx, artifact1, offset, limit)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Artifact, int, *int) artifact.TextArtifactContent); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.ArtifactWithHead, int, *int) artifact.TextArtifactContent); ok {
 		r0 = returnFunc(ctx, artifact1, offset, limit)
 	} else {
 		r0 = ret.Get(0).(artifact.TextArtifactContent)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Artifact, int, *int) error); ok {
+	if returnFunc, ok := ret.Get(1).(func(context.Context, models.ArtifactWithHead, int, *int) error); ok {
 		r1 = returnFunc(ctx, artifact1, offset, limit)
 	} else {
 		r1 = ret.Error(1)
@@ -691,22 +1085,22 @@ type Manager_ReadTextArtifactContent_Call struct {
 
 // ReadTextArtifactContent is a helper method to define mock.On call
 //   - ctx context.Context
-//   - artifact1 models.Artifact
+//   - artifact1 models.ArtifactWithHead
 //   - offset int
 //   - limit *int
 func (_e *Manager_Expecter) ReadTextArtifactContent(ctx interface{}, artifact1 interface{}, offset interface{}, limit interface{}) *Manager_ReadTextArtifactContent_Call {
 	return &Manager_ReadTextArtifactContent_Call{Call: _e.mock.On("ReadTextArtifactContent", ctx, artifact1, offset, limit)}
 }
 
-func (_c *Manager_ReadTextArtifactContent_Call) Run(run func(ctx context.Context, artifact1 models.Artifact, offset int, limit *int)) *Manager_ReadTextArtifactContent_Call {
+func (_c *Manager_ReadTextArtifactContent_Call) Run(run func(ctx context.Context, artifact1 models.ArtifactWithHead, offset int, limit *int)) *Manager_ReadTextArtifactContent_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 models.Artifact
+		var arg1 models.ArtifactWithHead
 		if args[1] != nil {
-			arg1 = args[1].(models.Artifact)
+			arg1 = args[1].(models.ArtifactWithHead)
 		}
 		var arg2 int
 		if args[2] != nil {
@@ -731,28 +1125,28 @@ func (_c *Manager_ReadTextArtifactContent_Call) Return(textArtifactContent artif
 	return _c
 }
 
-func (_c *Manager_ReadTextArtifactContent_Call) RunAndReturn(run func(ctx context.Context, artifact1 models.Artifact, offset int, limit *int) (artifact.TextArtifactContent, error)) *Manager_ReadTextArtifactContent_Call {
+func (_c *Manager_ReadTextArtifactContent_Call) RunAndReturn(run func(ctx context.Context, artifact1 models.ArtifactWithHead, offset int, limit *int) (artifact.TextArtifactContent, error)) *Manager_ReadTextArtifactContent_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // RegisterNewArtifact provides a mock function for the type Manager
-func (_mock *Manager) RegisterNewArtifact(ctx context.Context, workspace models.Workspace, stagingObjKey string, name string, description *string, activeSession db.Database) (models.Artifact, error) {
+func (_mock *Manager) RegisterNewArtifact(ctx context.Context, workspace models.Workspace, stagingObjKey string, name string, description *string, activeSession db.Database) (models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, workspace, stagingObjKey, name, description, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for RegisterNewArtifact")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) (models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) (models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, workspace, stagingObjKey, name, description, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Workspace, string, string, *string, db.Database) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, workspace, stagingObjKey, name, description, activeSession)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Workspace, string, string, *string, db.Database) error); ok {
 		r1 = returnFunc(ctx, workspace, stagingObjKey, name, description, activeSession)
@@ -816,33 +1210,33 @@ func (_c *Manager_RegisterNewArtifact_Call) Run(run func(ctx context.Context, wo
 	return _c
 }
 
-func (_c *Manager_RegisterNewArtifact_Call) Return(artifact1 models.Artifact, err error) *Manager_RegisterNewArtifact_Call {
-	_c.Call.Return(artifact1, err)
+func (_c *Manager_RegisterNewArtifact_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Manager_RegisterNewArtifact_Call {
+	_c.Call.Return(artifactWithHead, err)
 	return _c
 }
 
-func (_c *Manager_RegisterNewArtifact_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, stagingObjKey string, name string, description *string, activeSession db.Database) (models.Artifact, error)) *Manager_RegisterNewArtifact_Call {
+func (_c *Manager_RegisterNewArtifact_Call) RunAndReturn(run func(ctx context.Context, workspace models.Workspace, stagingObjKey string, name string, description *string, activeSession db.Database) (models.ArtifactWithHead, error)) *Manager_RegisterNewArtifact_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // RenameArtifact provides a mock function for the type Manager
-func (_mock *Manager) RenameArtifact(ctx context.Context, artifactID string, newName string, activeSession db.Database) (models.Artifact, error) {
+func (_mock *Manager) RenameArtifact(ctx context.Context, artifactID string, newName string, activeSession db.Database) (models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, artifactID, newName, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for RenameArtifact")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, db.Database) (models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, db.Database) (models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, artifactID, newName, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, db.Database) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, db.Database) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, artifactID, newName, activeSession)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, db.Database) error); ok {
 		r1 = returnFunc(ctx, artifactID, newName, activeSession)
@@ -894,12 +1288,12 @@ func (_c *Manager_RenameArtifact_Call) Run(run func(ctx context.Context, artifac
 	return _c
 }
 
-func (_c *Manager_RenameArtifact_Call) Return(artifact1 models.Artifact, err error) *Manager_RenameArtifact_Call {
-	_c.Call.Return(artifact1, err)
+func (_c *Manager_RenameArtifact_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Manager_RenameArtifact_Call {
+	_c.Call.Return(artifactWithHead, err)
 	return _c
 }
 
-func (_c *Manager_RenameArtifact_Call) RunAndReturn(run func(ctx context.Context, artifactID string, newName string, activeSession db.Database) (models.Artifact, error)) *Manager_RenameArtifact_Call {
+func (_c *Manager_RenameArtifact_Call) RunAndReturn(run func(ctx context.Context, artifactID string, newName string, activeSession db.Database) (models.ArtifactWithHead, error)) *Manager_RenameArtifact_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -977,23 +1371,23 @@ func (_c *Manager_StageTextBlob_Call) RunAndReturn(run func(ctx context.Context,
 }
 
 // StageUpdatedArtifactText provides a mock function for the type Manager
-func (_mock *Manager) StageUpdatedArtifactText(ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64, activeSession db.Database) (models.Artifact, string, error) {
+func (_mock *Manager) StageUpdatedArtifactText(ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64, activeSession db.Database) (models.ArtifactWithHead, string, error) {
 	ret := _mock.Called(ctx, artifactID, edits, baseRevision, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for StageUpdatedArtifactText")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 string
 	var r2 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []models.TextEdit, *int64, db.Database) (models.Artifact, string, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []models.TextEdit, *int64, db.Database) (models.ArtifactWithHead, string, error)); ok {
 		return returnFunc(ctx, artifactID, edits, baseRevision, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []models.TextEdit, *int64, db.Database) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []models.TextEdit, *int64, db.Database) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, artifactID, edits, baseRevision, activeSession)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, string, []models.TextEdit, *int64, db.Database) string); ok {
 		r1 = returnFunc(ctx, artifactID, edits, baseRevision, activeSession)
@@ -1056,35 +1450,35 @@ func (_c *Manager_StageUpdatedArtifactText_Call) Run(run func(ctx context.Contex
 	return _c
 }
 
-func (_c *Manager_StageUpdatedArtifactText_Call) Return(artifact1 models.Artifact, s string, err error) *Manager_StageUpdatedArtifactText_Call {
-	_c.Call.Return(artifact1, s, err)
+func (_c *Manager_StageUpdatedArtifactText_Call) Return(artifactWithHead models.ArtifactWithHead, s string, err error) *Manager_StageUpdatedArtifactText_Call {
+	_c.Call.Return(artifactWithHead, s, err)
 	return _c
 }
 
-func (_c *Manager_StageUpdatedArtifactText_Call) RunAndReturn(run func(ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64, activeSession db.Database) (models.Artifact, string, error)) *Manager_StageUpdatedArtifactText_Call {
+func (_c *Manager_StageUpdatedArtifactText_Call) RunAndReturn(run func(ctx context.Context, artifactID string, edits []models.TextEdit, baseRevision *int64, activeSession db.Database) (models.ArtifactWithHead, string, error)) *Manager_StageUpdatedArtifactText_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // UpdateArtifactContent provides a mock function for the type Manager
-func (_mock *Manager) UpdateArtifactContent(ctx context.Context, artifact1 models.Artifact, stagingObjKey string, activeSession db.Database) (models.Artifact, error) {
+func (_mock *Manager) UpdateArtifactContent(ctx context.Context, artifact1 models.ArtifactWithHead, stagingObjKey string, activeSession db.Database) (models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, artifact1, stagingObjKey, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for UpdateArtifactContent")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Artifact, string, db.Database) (models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.ArtifactWithHead, string, db.Database) (models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, artifact1, stagingObjKey, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Artifact, string, db.Database) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.ArtifactWithHead, string, db.Database) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, artifact1, stagingObjKey, activeSession)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Artifact, string, db.Database) error); ok {
+	if returnFunc, ok := ret.Get(1).(func(context.Context, models.ArtifactWithHead, string, db.Database) error); ok {
 		r1 = returnFunc(ctx, artifact1, stagingObjKey, activeSession)
 	} else {
 		r1 = ret.Error(1)
@@ -1099,22 +1493,22 @@ type Manager_UpdateArtifactContent_Call struct {
 
 // UpdateArtifactContent is a helper method to define mock.On call
 //   - ctx context.Context
-//   - artifact1 models.Artifact
+//   - artifact1 models.ArtifactWithHead
 //   - stagingObjKey string
 //   - activeSession db.Database
 func (_e *Manager_Expecter) UpdateArtifactContent(ctx interface{}, artifact1 interface{}, stagingObjKey interface{}, activeSession interface{}) *Manager_UpdateArtifactContent_Call {
 	return &Manager_UpdateArtifactContent_Call{Call: _e.mock.On("UpdateArtifactContent", ctx, artifact1, stagingObjKey, activeSession)}
 }
 
-func (_c *Manager_UpdateArtifactContent_Call) Run(run func(ctx context.Context, artifact1 models.Artifact, stagingObjKey string, activeSession db.Database)) *Manager_UpdateArtifactContent_Call {
+func (_c *Manager_UpdateArtifactContent_Call) Run(run func(ctx context.Context, artifact1 models.ArtifactWithHead, stagingObjKey string, activeSession db.Database)) *Manager_UpdateArtifactContent_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 models.Artifact
+		var arg1 models.ArtifactWithHead
 		if args[1] != nil {
-			arg1 = args[1].(models.Artifact)
+			arg1 = args[1].(models.ArtifactWithHead)
 		}
 		var arg2 string
 		if args[2] != nil {
@@ -1134,33 +1528,33 @@ func (_c *Manager_UpdateArtifactContent_Call) Run(run func(ctx context.Context, 
 	return _c
 }
 
-func (_c *Manager_UpdateArtifactContent_Call) Return(artifact11 models.Artifact, err error) *Manager_UpdateArtifactContent_Call {
-	_c.Call.Return(artifact11, err)
+func (_c *Manager_UpdateArtifactContent_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Manager_UpdateArtifactContent_Call {
+	_c.Call.Return(artifactWithHead, err)
 	return _c
 }
 
-func (_c *Manager_UpdateArtifactContent_Call) RunAndReturn(run func(ctx context.Context, artifact1 models.Artifact, stagingObjKey string, activeSession db.Database) (models.Artifact, error)) *Manager_UpdateArtifactContent_Call {
+func (_c *Manager_UpdateArtifactContent_Call) RunAndReturn(run func(ctx context.Context, artifact1 models.ArtifactWithHead, stagingObjKey string, activeSession db.Database) (models.ArtifactWithHead, error)) *Manager_UpdateArtifactContent_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // UpdateArtifactDescription provides a mock function for the type Manager
-func (_mock *Manager) UpdateArtifactDescription(ctx context.Context, artifactID string, newDescription *string, activeSession db.Database) (models.Artifact, error) {
+func (_mock *Manager) UpdateArtifactDescription(ctx context.Context, artifactID string, newDescription *string, activeSession db.Database) (models.ArtifactWithHead, error) {
 	ret := _mock.Called(ctx, artifactID, newDescription, activeSession)
 
 	if len(ret) == 0 {
 		panic("no return value specified for UpdateArtifactDescription")
 	}
 
-	var r0 models.Artifact
+	var r0 models.ArtifactWithHead
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *string, db.Database) (models.Artifact, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *string, db.Database) (models.ArtifactWithHead, error)); ok {
 		return returnFunc(ctx, artifactID, newDescription, activeSession)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *string, db.Database) models.Artifact); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *string, db.Database) models.ArtifactWithHead); ok {
 		r0 = returnFunc(ctx, artifactID, newDescription, activeSession)
 	} else {
-		r0 = ret.Get(0).(models.Artifact)
+		r0 = ret.Get(0).(models.ArtifactWithHead)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, string, *string, db.Database) error); ok {
 		r1 = returnFunc(ctx, artifactID, newDescription, activeSession)
@@ -1212,12 +1606,90 @@ func (_c *Manager_UpdateArtifactDescription_Call) Run(run func(ctx context.Conte
 	return _c
 }
 
-func (_c *Manager_UpdateArtifactDescription_Call) Return(artifact1 models.Artifact, err error) *Manager_UpdateArtifactDescription_Call {
-	_c.Call.Return(artifact1, err)
+func (_c *Manager_UpdateArtifactDescription_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Manager_UpdateArtifactDescription_Call {
+	_c.Call.Return(artifactWithHead, err)
 	return _c
 }
 
-func (_c *Manager_UpdateArtifactDescription_Call) RunAndReturn(run func(ctx context.Context, artifactID string, newDescription *string, activeSession db.Database) (models.Artifact, error)) *Manager_UpdateArtifactDescription_Call {
+func (_c *Manager_UpdateArtifactDescription_Call) RunAndReturn(run func(ctx context.Context, artifactID string, newDescription *string, activeSession db.Database) (models.ArtifactWithHead, error)) *Manager_UpdateArtifactDescription_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// UpdateArtifactVersionLimit provides a mock function for the type Manager
+func (_mock *Manager) UpdateArtifactVersionLimit(ctx context.Context, artifactID string, maxVersions *int, activeSession db.Database) (models.ArtifactWithHead, error) {
+	ret := _mock.Called(ctx, artifactID, maxVersions, activeSession)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateArtifactVersionLimit")
+	}
+
+	var r0 models.ArtifactWithHead
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *int, db.Database) (models.ArtifactWithHead, error)); ok {
+		return returnFunc(ctx, artifactID, maxVersions, activeSession)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *int, db.Database) models.ArtifactWithHead); ok {
+		r0 = returnFunc(ctx, artifactID, maxVersions, activeSession)
+	} else {
+		r0 = ret.Get(0).(models.ArtifactWithHead)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, *int, db.Database) error); ok {
+		r1 = returnFunc(ctx, artifactID, maxVersions, activeSession)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Manager_UpdateArtifactVersionLimit_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateArtifactVersionLimit'
+type Manager_UpdateArtifactVersionLimit_Call struct {
+	*mock.Call
+}
+
+// UpdateArtifactVersionLimit is a helper method to define mock.On call
+//   - ctx context.Context
+//   - artifactID string
+//   - maxVersions *int
+//   - activeSession db.Database
+func (_e *Manager_Expecter) UpdateArtifactVersionLimit(ctx interface{}, artifactID interface{}, maxVersions interface{}, activeSession interface{}) *Manager_UpdateArtifactVersionLimit_Call {
+	return &Manager_UpdateArtifactVersionLimit_Call{Call: _e.mock.On("UpdateArtifactVersionLimit", ctx, artifactID, maxVersions, activeSession)}
+}
+
+func (_c *Manager_UpdateArtifactVersionLimit_Call) Run(run func(ctx context.Context, artifactID string, maxVersions *int, activeSession db.Database)) *Manager_UpdateArtifactVersionLimit_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 *int
+		if args[2] != nil {
+			arg2 = args[2].(*int)
+		}
+		var arg3 db.Database
+		if args[3] != nil {
+			arg3 = args[3].(db.Database)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *Manager_UpdateArtifactVersionLimit_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Manager_UpdateArtifactVersionLimit_Call {
+	_c.Call.Return(artifactWithHead, err)
+	return _c
+}
+
+func (_c *Manager_UpdateArtifactVersionLimit_Call) RunAndReturn(run func(ctx context.Context, artifactID string, maxVersions *int, activeSession db.Database) (models.ArtifactWithHead, error)) *Manager_UpdateArtifactVersionLimit_Call {
 	_c.Call.Return(run)
 	return _c
 }

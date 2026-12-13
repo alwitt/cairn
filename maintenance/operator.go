@@ -14,12 +14,13 @@ import (
 	"github.com/go-playground/validator/v10"
 )
 
-// The names one iteration's three reconciliations are reported under. A failure log carries the
+// The names one iteration's four reconciliations are reported under. A failure log carries the
 // one it came from, so an operator reading it knows which external system to go look at without
 // decoding the error.
 const (
 	sweepWorkspaceVolumeStates = "workspace-volume-states"
 	sweepStagingObjects        = "staging-objects"
+	sweepUnreferencedObjects   = "unreferenced-objects"
 	sweepStorageObjects        = "storage-objects"
 )
 
@@ -30,10 +31,11 @@ type Operator interface {
 		§8.3.2).
 
 		Every reconciliation the loop owns runs here, in one pass: the workspace volume states
-		against docker, then the staging and storage objects against the artifact entries. They
-		are independent, so each runs whatever the one before it did - the staging sweep needs
-		no database at all, and the volume sweep needs no object store, so a fault in one
-		external system does not withhold the work that does not depend on it.
+		against docker, then the staging objects, then the storage objects no version uses, then
+		the storage objects against the storage object entries. They are independent, so each
+		runs whatever the one before it did - the staging sweep needs no database at all, and
+		the volume sweep needs no object store, so a fault in one external system does not
+		withhold the work that does not depend on it.
 
 		A NIL RETURN DOES NOT MEAN EVERY SWEEP SUCCEEDED. The return is the loop's halt
 		signal, not a result: it is non-nil only when continuing to loop would be the wrong
@@ -125,7 +127,7 @@ func (o *operatorImpl) PerformMaintenance(ctx context.Context, timestamp time.Ti
 
 	// A zero timestamp fails silently rather than loudly if it is let through: it puts every
 	// grace window's cutoff in year one, so nothing is ever old enough to reclaim and no entry
-	// is ever settled enough to quarantine. The iteration would do nothing at all and report
+	// is ever settled enough to remove as missing. The iteration would do nothing at all and report
 	// success for as long as the deployment lives.
 	if timestamp.IsZero() {
 		return goutils.NewValidationError("maintenance timestamp is required", nil, true)
@@ -133,11 +135,12 @@ func (o *operatorImpl) PerformMaintenance(ctx context.Context, timestamp time.Ti
 
 	var volumes VolumeStateSyncReport
 	var staging StagingReapReport
+	var unreferenced UnreferencedObjectReapReport
 	var storage StorageReconcileReport
 
 	// Deferred so it is emitted on the halt path too, describing what landed before the
 	// iteration gave up. The manager logs each individual correction, orphan volume, and
-	// quarantine; this is the one line that shows the loop is alive without turning on `Debug`.
+	// missing object; this is the one line that shows the loop is alive without turning on `Debug`.
 	defer func() {
 		log.
 			WithFields(logTags).
@@ -147,14 +150,16 @@ func (o *operatorImpl) PerformMaintenance(ctx context.Context, timestamp time.Ti
 			WithField("volumes_orphaned", len(volumes.OrphanVolumes)).
 			WithField("staging_examined", staging.Examined).
 			WithField("staging_deleted", staging.Deleted).
+			WithField("unreferenced_examined", unreferenced.Examined).
+			WithField("unreferenced_deleted", unreferenced.Deleted).
 			WithField("storage_examined", storage.Examined).
 			WithField("storage_deleted", storage.Deleted).
-			WithField("artifacts_flagged", len(storage.FlaggedMissing)).
+			WithField("storage_missing", len(storage.MissingObjects)).
 			Info("Completed maintenance iteration")
 	}()
 
-	// First because it is the only sweep needing neither the object store nor the artifact
-	// entries. A deployment whose object store is unreachable still gets its volume states
+	// First because it is the only sweep needing neither the object store nor the storage
+	// object entries. A deployment whose object store is unreachable still gets its volume states
 	// settled.
 	var err error
 	volumes, err = o.manager.SyncWorkspaceVolumeStates(ctx)
@@ -162,14 +167,19 @@ func (o *operatorImpl) PerformMaintenance(ctx context.Context, timestamp time.Ti
 		return err
 	}
 
-	// The whole bucket, not one workspace. The scoped form exists for the on-demand operator
-	// endpoint (see DESIGN §7.1); the periodic iteration has no reason to leave anything out.
-	staging, err = o.manager.DeleteOrphanedStagingObjects(ctx, timestamp, nil)
+	staging, err = o.manager.DeleteOrphanedStagingObjects(ctx, timestamp)
 	if err != nil && o.reportSweepFailure(ctx, sweepStagingObjects, err) {
 		return err
 	}
 
-	storage, err = o.manager.ReconcileStorageObjects(ctx, timestamp, nil)
+	// Before the reconcile, so the reconcile works on what is left: it never reads an entry
+	// this sweep removed, and it reclaims bytes this sweep failed to delete.
+	unreferenced, err = o.manager.DeleteUnreferencedStorageObjects(ctx, timestamp)
+	if err != nil && o.reportSweepFailure(ctx, sweepUnreferencedObjects, err) {
+		return err
+	}
+
+	storage, err = o.manager.ReconcileStorageObjects(ctx, timestamp)
 	if err != nil && o.reportSweepFailure(ctx, sweepStorageObjects, err) {
 		return err
 	}

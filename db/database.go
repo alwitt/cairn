@@ -51,14 +51,49 @@ type ArtifactQueryFilter struct {
 	TargetIDs []string
 	// TargetNames the specific artifact names to query for
 	TargetNames []string
-	// ArtifactStates the specific artifact states to query for.
-	//
-	// This is a listing option, not a hardcoded filter: leaving it empty returns artifacts in
-	// every state. The caller decides what to surface — the API layer defaults it to
-	// `RECORDED`, and asks for `MISSING_OBJECT` when triaging (see DESIGN §7.1).
-	ArtifactStates []models.ArtifactStateENUM `validate:"omitempty,dive,artifact_state"`
-	// ObjectKeys the specific backing object keys to query for
+	// HeadObjectState list artifacts by whether their HEAD version has its storage object.
+	// `MISSING` lists those whose HEAD bytes were lost and its storage object entry deleted;
+	// an operator uses it to find lost content. `PRESENT` lists those whose HEAD has its
+	// object. Unset or `ANY` lists both.
+	HeadObjectState models.HeadObjectStateENUM `validate:"omitempty,head_object_state"`
+}
+
+// StorageObjectQueryFilter query filter conditions to list storage objects
+type StorageObjectQueryFilter struct {
+	CommonListEntryQueryFilter
+	// TargetIDs the specific storage object ID set to query for
+	TargetIDs []string
+	// Checksums the specific object checksums to query for. Each must be a base64 SHA-256, so
+	// a checksum mangled on the way in is refused rather than quietly matching nothing.
+	Checksums []string `validate:"omitempty,dive,sha256_b64"`
+	// ObjectKeys the specific object keys to query for
 	ObjectKeys []string
+	// ObjectKeyPrefix only list storage objects whose key starts with this prefix. The match is
+	// a plain, case-sensitive string compare. The storage reconciliation uses it to read the
+	// entries under the key prefix it sweeps.
+	ObjectKeyPrefix *string
+	// UnusedOnly only list storage objects no artifact version points at. The object reaper
+	// uses it to find entries it may delete.
+	UnusedOnly bool
+}
+
+// ArtifactVersionQueryFilter query filter conditions to list artifact versions
+type ArtifactVersionQueryFilter struct {
+	CommonListEntryQueryFilter
+	// ArtifactID fetch versions belonging to this parent artifact
+	ArtifactID *string
+	// TargetIDs the specific artifact version ID set to query for
+	TargetIDs []string
+	// ObjectIDs fetch versions pointing at these storage objects
+	ObjectIDs []string
+	// Checksums fetch versions whose storage object has one of these checksums. A version whose
+	// bytes were lost has no object, so it never matches. Each must be a base64 SHA-256, so a
+	// checksum mangled on the way in is refused rather than quietly matching nothing.
+	Checksums []string `validate:"omitempty,dive,sha256_b64"`
+	// ObjectState list versions by whether they have their storage object. `MISSING` lists
+	// those whose bytes were lost and whose storage object entry was deleted. `PRESENT` lists
+	// those that have their object. Unset or `ANY` lists both.
+	ObjectState models.HeadObjectStateENUM `validate:"omitempty,head_object_state"`
 }
 
 // NewWorkspaceParameter new workspace parameters
@@ -83,12 +118,31 @@ type NewArtifactParameter struct {
 	Name string
 	// Description an optional description for the artifact
 	Description *string
-	// ObjectKey the complete object key backing this artifact in the object store
+	// ObjectID ID of the storage object holding the first version's bytes
+	ObjectID string
+	// MaxVersions the most versions the artifact keeps; nil keeps every version. When set, it
+	// must be at least 1.
+	MaxVersions *int
+}
+
+// NewStorageObjectParameter new storage object parameters
+type NewStorageObjectParameter struct {
+	// ObjectKey the complete object key of the object in the object store
 	ObjectKey string
-	// MIMEType server-sniffed content type of the backing object
-	MIMEType string
-	// Size size of the backing object in bytes
+	// Size size of the object in bytes
 	Size int64
+	// MIMEType server-sniffed content type of the object
+	MIMEType string
+	// Checksum SHA-256 of the object's bytes, base64 encoded
+	Checksum string
+}
+
+// NewArtifactVersionParameter new artifact version parameters
+type NewArtifactVersionParameter struct {
+	// ArtifactID ID of the parent artifact
+	ArtifactID string
+	// ObjectID ID of the storage object holding the version's bytes
+	ObjectID string
 }
 
 // Database the database handle to interacting with the data base.
@@ -257,17 +311,54 @@ type Database interface {
 	// Artifact
 
 	/*
-		DefineNewArtifact record a new artifact.
+		DefineNewArtifact record a new artifact, with its first version on an existing storage
+		object.
 
-		Called only after the backing object is in place at its final key (see DESIGN §6.1),
-		so the entry is committed directly as `RECORDED` — there is no pending state. Name
-		uniqueness within the parent workspace is enforced by the DB constraint.
+		The artifact, its first version, and HEAD pointing at that version are written
+		together, at revision 1. The storage object must exist; a missing one is a
+		`NotFoundError`. Name uniqueness within the parent workspace is enforced by the DB
+		constraint.
 
 			@param ctx context.Context - execution context
 			@param params NewArtifactParameter - new artifact parameters
 			@returns the new artifact entry
 	*/
 	DefineNewArtifact(ctx context.Context, params NewArtifactParameter) (models.Artifact, error)
+
+	/*
+		GetArtifactWithHead fetch an artifact by ID, with its HEAD version and the storage
+		object holding the HEAD's bytes, in one query
+
+			@param ctx context.Context - execution context
+			@param artifactID string - artifact ID
+			@returns the artifact with its HEAD
+	*/
+	GetArtifactWithHead(ctx context.Context, artifactID string) (models.ArtifactWithHead, error)
+
+	/*
+		GetArtifactByNameWithHead fetch an artifact by name within a workspace, with its HEAD
+		version and the storage object holding the HEAD's bytes, in one query
+
+			@param ctx context.Context - execution context
+			@param workspaceID string - ID of the parent workspace
+			@param name string - artifact name
+			@returns the artifact with its HEAD
+	*/
+	GetArtifactByNameWithHead(
+		ctx context.Context, workspaceID string, name string,
+	) (models.ArtifactWithHead, error)
+
+	/*
+		ListArtifactsWithHead list artifacts, each with its HEAD version and the storage object
+		holding the HEAD's bytes, in one query. It takes the same filters as `ListArtifacts`.
+
+			@param ctx context.Context - execution context
+			@param filters ArtifactQueryFilter - query filtering conditions
+			@returns list of artifacts with their HEADs
+	*/
+	ListArtifactsWithHead(
+		ctx context.Context, filters ArtifactQueryFilter,
+	) ([]models.ArtifactWithHead, error)
 
 	/*
 		GetArtifact fetch an artifact by ID
@@ -340,67 +431,241 @@ type Database interface {
 	) error
 
 	/*
-		UpdateArtifactObject repoint an artifact at a newly written backing object.
+		UpdateArtifactObject add a new version of an artifact, on an existing storage object,
+		and move HEAD to it.
 
-		The artifact's bytes are replaced by copying them to a NEW final key and flipping the
-		row over to it in one update, so readers always observe a complete object. The old
-		object is orphaned by design and reclaimed later by the object-reaping GC (see
-		DESIGN §6.3).
+		The previous versions are kept, up to the artifact's version limit. Every call adds a
+		version, even when the object is the one HEAD already points at.
 
-		Also restores the entry to `RECORDED`, so re-uploading the bytes of an artifact
-		quarantined as `MISSING_OBJECT` brings it back into service.
-
-		The same update raises the entry's revision by one. The increment is computed in SQL
-		rather than from the entry read beforehand: two unguarded writers that both read
-		revision N would otherwise both write N+1, and one revision would name two different
-		objects (see DESIGN §7.5.2).
+		HEAD moves and the revision goes up by one in a single update. The increment is
+		computed in SQL rather than from the entry read beforehand: two unguarded writers that
+		both read revision N would otherwise both write N+1, and one revision would name two
+		different versions (see DESIGN §7.5.2).
 
 		With an expected revision, the update is a compare-and-swap. The revision check is part
 		of the update's own WHERE clause rather than a separate read before it, so there is no
 		window between the compare and the write. An entry that has moved past the expected
-		revision is left untouched, and an `ArtifactRevisionConflictError` is returned. Without
-		an expected revision, the update is last-writer-wins.
+		revision is left untouched, and an `ArtifactRevisionConflictError` is returned. Like any
+		error from this package, it means the transaction must roll back, which also removes the
+		new version. Without an expected revision, the update is last-writer-wins.
 
 			@param ctx context.Context - execution context
 			@param artifactID string - artifact ID
-			@param objectKey string - the new backing object key
-			@param mimeType string - server-sniffed content type of the new object
-			@param size int64 - size of the new object in bytes
+			@param objectID string - ID of the storage object holding the new version's bytes
 			@param expectedRevision *int64 - if set, only update the entry while it is still at
 			    this revision
 	*/
 	UpdateArtifactObject(
-		ctx context.Context,
-		artifactID string,
-		objectKey string,
-		mimeType string,
-		size int64,
-		expectedRevision *int64,
+		ctx context.Context, artifactID string, objectID string, expectedRevision *int64,
 	) error
 
 	/*
-		MarkArtifactMissingObject quarantine an artifact whose backing object is gone.
+		MoveArtifactHead move an artifact's HEAD to one of its existing versions.
 
-		A data-loss signal rather than routine garbage, so it is not auto-remediated: the
-		transition preserves the row as evidence of the loss and surfaces the incident for an
-		operator, who may then delete the row (see DESIGN §8.2.1).
+		The version must belong to the artifact; another artifact's version is a
+		`NotFoundError`. A version whose bytes were lost is refused with a `ConsistencyError`.
+		Every move, including one to the version already at HEAD, raises the revision by one,
+		with the same compare-and-swap as `UpdateArtifactObject`.
 
 			@param ctx context.Context - execution context
 			@param artifactID string - artifact ID
+			@param versionID string - ID of the version to make HEAD
+			@param expectedRevision *int64 - if set, only move HEAD while the entry is still at
+			    this revision
 	*/
-	MarkArtifactMissingObject(ctx context.Context, artifactID string) error
+	MoveArtifactHead(
+		ctx context.Context, artifactID string, versionID string, expectedRevision *int64,
+	) error
 
 	/*
-		DeleteArtifact delete an artifact entry.
+		UpdateArtifactVersionLimit change the most versions an artifact keeps.
+
+		The limit is enforced at once: if the artifact holds more versions than it allows, the
+		oldest are pruned in the same transaction. The HEAD version is never pruned.
+
+			@param ctx context.Context - execution context
+			@param artifactID string - artifact ID
+			@param maxVersions *int - the most versions the artifact keeps; nil keeps every
+			    version. When set, it must be at least 1.
+	*/
+	UpdateArtifactVersionLimit(ctx context.Context, artifactID string, maxVersions *int) error
+
+	/*
+		DeleteArtifact delete an artifact entry, and with it all its versions.
 
 		Idempotent — deleting an absent entry is a no-op. No object-store interaction: the
-		object the row referenced is left in the store and reclaimed later by the
-		object-reaping GC (see DESIGN §4.1, §8.2.1).
+		storage objects the versions pointed at stay, for the object reaper (see DESIGN §4.1,
+		§8.2.1).
 
 			@param ctx context.Context - execution context
 			@param artifactID string - artifact ID
 	*/
 	DeleteArtifact(ctx context.Context, artifactID string) error
+
+	// ------------------------------------------------------------------------------------
+	// Storage Object
+
+	/*
+		DefineNewStorageObject record an object already copied to its final key.
+
+		Called only after the copy, so the entry never points at an object that is not there
+		yet (see DESIGN §2.3, §6.1).
+
+		The checksum is the de-dup key. If an entry with the same checksum already exists, no
+		entry is added and a `StorageObjectExistsError` is returned. The refused insert leaves
+		the transaction usable, so the caller can call `GetStorageObjectByChecksum` in the same
+		transaction and use the existing entry instead.
+
+			@param ctx context.Context - execution context
+			@param params NewStorageObjectParameter - new storage object parameters
+			@returns the new storage object entry
+	*/
+	DefineNewStorageObject(
+		ctx context.Context, params NewStorageObjectParameter,
+	) (models.StorageObject, error)
+
+	/*
+		GetStorageObject fetch a storage object by ID
+
+			@param ctx context.Context - execution context
+			@param objectID string - storage object ID
+			@returns the storage object entry
+	*/
+	GetStorageObject(ctx context.Context, objectID string) (models.StorageObject, error)
+
+	/*
+		GetStorageObjectByChecksum fetch a storage object by the checksum of its bytes.
+
+		Checksums are unique, so this finds at most one entry. A `NotFoundError` means cairn
+		does not hold this content yet.
+
+			@param ctx context.Context - execution context
+			@param checksum string - SHA-256 of the object's bytes, base64 encoded
+			@returns the storage object entry
+	*/
+	GetStorageObjectByChecksum(
+		ctx context.Context, checksum string,
+	) (models.StorageObject, error)
+
+	/*
+		ListStorageObjects list storage objects
+
+			@param ctx context.Context - execution context
+			@param filters StorageObjectQueryFilter - query filtering conditions
+			@returns list of storage objects
+	*/
+	ListStorageObjects(
+		ctx context.Context, filters StorageObjectQueryFilter,
+	) ([]models.StorageObject, error)
+
+	/*
+		DeleteStorageObject delete a storage object entry no artifact version uses.
+
+		The routine delete the object reaper uses. Refused with a `StorageObjectInUseError`
+		while an artifact version points at the object: deleting the entry would set the
+		version's object to NULL, which is only right when the bytes are gone (use
+		`DeleteMissingStorageObject` for that).
+
+		Idempotent: deleting an absent entry does nothing. Only the entry is deleted; the
+		object store is not touched.
+
+			@param ctx context.Context - execution context
+			@param objectID string - storage object ID
+	*/
+	DeleteStorageObject(ctx context.Context, objectID string) error
+
+	/*
+		DeleteMissingStorageObject delete the entry of a storage object whose bytes are gone.
+
+		Unlike `DeleteStorageObject`, it deletes the entry even while artifact versions point
+		at it. Those versions stay, with their object set to NULL, as the record of the lost
+		content. The audit event lists them, and is its own type so data loss stands apart
+		from routine cleanup.
+
+		Idempotent: deleting an absent entry does nothing. The object store is not touched.
+
+			@param ctx context.Context - execution context
+			@param objectID string - storage object ID
+			@returns whether the entry was removed. False when it was already gone.
+	*/
+	DeleteMissingStorageObject(ctx context.Context, objectID string) (bool, error)
+
+	// ------------------------------------------------------------------------------------
+	// Artifact Version
+
+	/*
+		DefineNewArtifactVersion record a new version of an artifact, on an existing storage
+		object.
+
+		Both the artifact and the storage object must exist; a missing one is a
+		`NotFoundError`. Defining a version does not make it the artifact's HEAD. If the
+		artifact has a version limit, its oldest versions past the limit are pruned in the same
+		transaction; the HEAD version is never pruned.
+
+			@param ctx context.Context - execution context
+			@param params NewArtifactVersionParameter - new artifact version parameters
+			@returns the new artifact version entry
+	*/
+	DefineNewArtifactVersion(
+		ctx context.Context, params NewArtifactVersionParameter,
+	) (models.ArtifactVersion, error)
+
+	/*
+		GetArtifactVersion fetch an artifact version by ID
+
+			@param ctx context.Context - execution context
+			@param versionID string - artifact version ID
+			@returns the artifact version entry
+	*/
+	GetArtifactVersion(ctx context.Context, versionID string) (models.ArtifactVersion, error)
+
+	/*
+		GetArtifactVersionWithObject fetch an artifact version by ID, with the storage object
+		holding its bytes, in one query
+
+			@param ctx context.Context - execution context
+			@param versionID string - artifact version ID
+			@returns the artifact version with its storage object
+	*/
+	GetArtifactVersionWithObject(
+		ctx context.Context, versionID string,
+	) (models.ArtifactVersionWithObject, error)
+
+	/*
+		ListArtifactVersions list artifact versions, oldest first
+
+			@param ctx context.Context - execution context
+			@param filters ArtifactVersionQueryFilter - query filtering conditions
+			@returns list of artifact versions
+	*/
+	ListArtifactVersions(
+		ctx context.Context, filters ArtifactVersionQueryFilter,
+	) ([]models.ArtifactVersion, error)
+
+	/*
+		ListArtifactVersionsWithObject list artifact versions, oldest first, each with the
+		storage object holding its bytes, in one query. It takes the same filters as
+		`ListArtifactVersions`.
+
+			@param ctx context.Context - execution context
+			@param filters ArtifactVersionQueryFilter - query filtering conditions
+			@returns list of artifact versions with their storage objects
+	*/
+	ListArtifactVersionsWithObject(
+		ctx context.Context, filters ArtifactVersionQueryFilter,
+	) ([]models.ArtifactVersionWithObject, error)
+
+	/*
+		ListVersionsOfArtifact list the versions of one artifact, oldest first
+
+			@param ctx context.Context - execution context
+			@param artifactID string - ID of the parent artifact
+			@param filters ArtifactVersionQueryFilter - query filtering conditions
+			@returns list of artifact versions
+	*/
+	ListVersionsOfArtifact(
+		ctx context.Context, artifactID string, filters ArtifactVersionQueryFilter,
+	) ([]models.ArtifactVersion, error)
 }
 
 // databaseImpl implements Database

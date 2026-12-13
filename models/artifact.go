@@ -2,33 +2,14 @@
 package models
 
 import (
-	"fmt"
 	"time"
-
-	"github.com/alwitt/goutils"
 )
 
-// ArtifactStateENUM artifact state ENUM
-type ArtifactStateENUM string
-
-const (
-	// ArtifactStateRecorded artifact is registered and its backing object is stored
-	ArtifactStateRecorded ArtifactStateENUM = "RECORDED"
-
-	// ArtifactStateMissingObject artifact's backing object is gone; a quarantine state
-	// preserving the metadata as evidence of the loss
-	ArtifactStateMissingObject ArtifactStateENUM = "MISSING_OBJECT"
-)
-
-// Values return list of valid ArtifactStateENUM values
-func (ArtifactStateENUM) Values() []ArtifactStateENUM {
-	return []ArtifactStateENUM{
-		ArtifactStateRecorded,
-		ArtifactStateMissingObject,
-	}
-}
-
-// Artifact is a single durable, agent facing artifact within a workspace
+// Artifact is a single durable, agent facing artifact within a workspace.
+//
+// An artifact is a container of versions. It records its HEAD version; the content of the
+// artifact is the content of its HEAD. The object holding the bytes, and its size and content
+// type, belong to the HEAD version's storage object, not to the artifact.
 type Artifact struct {
 	// ID artifact ID
 	ID string `json:"id" gorm:"column:id;primaryKey" validate:"required"`
@@ -44,22 +25,22 @@ type Artifact struct {
 	// Description an optional description for the artifact
 	Description *string `json:"description" gorm:"column:description;default:null" jsonschema:"an optional description for the artifact"`
 
-	// ObjectKey the complete object key backing this artifact in the object store
-	ObjectKey string `json:"object_key" gorm:"column:object_key;not null" validate:"required"`
+	// CurrentVersionID ID of the artifact's HEAD version. The association, and with it the
+	// foreign key, is declared on the persistence layer's `ArtifactEntry`.
+	//
+	// The column allows NULL only because an artifact row is inserted before its first version
+	// exists. The same transaction then points HEAD at that version, so a committed artifact
+	// always has a HEAD.
+	CurrentVersionID string `json:"current_version_id" gorm:"column:current_version_id;default:null;index" validate:"required" jsonschema:"ID of the artifact's HEAD version"`
 
-	// MIMEType server-sniffed content type; advisory metadata only, not a security boundary
-	MIMEType string `json:"mime_type" gorm:"column:mime_type;not null" validate:"required" jsonschema:"content type of the artifact"`
-
-	// Size size of the artifact in bytes
-	Size int64 `json:"size" gorm:"column:size;not null" validate:"gte=0" jsonschema:"size of the artifact in bytes"`
-
-	// State artifact state [RECORDED, MISSING_OBJECT]
-	State ArtifactStateENUM `json:"state" gorm:"column:state;not null;default:RECORDED" validate:"required,artifact_state" jsonschema:"artifact state. RECORDED: registered and stored, the normal live state. MISSING_OBJECT: the backing object is gone, a quarantine state preserving the metadata as evidence of the loss."`
-
-	// Revision content revision counter: 1 at create, +1 on every content change, never
-	// lowered. It moves only together with ObjectKey, in the same row update, which is what
-	// lets a guarded content update compare on it (see DESIGN §2.2, §7.5.2).
+	// Revision content revision counter: 1 at create, +1 on every HEAD move, never lowered.
+	// It moves only together with CurrentVersionID, in the same row update, which is what lets
+	// a guarded content update compare on it (see DESIGN §2.2, §7.5.2).
 	Revision int64 `json:"revision" gorm:"column:revision;not null;default:1" validate:"gte=1" jsonschema:"content revision of the artifact: 1 when created, and one higher after every content change"`
+
+	// MaxVersions the most versions this artifact keeps; once the count goes past it, the
+	// oldest versions are pruned. The HEAD version is never pruned. nil keeps every version.
+	MaxVersions *int `json:"max_versions,omitempty" gorm:"column:max_versions;default:null" validate:"omitempty,min=1" jsonschema:"the most versions the artifact keeps; the oldest are pruned past it. Unset keeps every version."`
 
 	// CreatedAt entry creation timestamp
 	CreatedAt time.Time `json:"created_at"`
@@ -67,34 +48,69 @@ type Artifact struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// ValidStateNextState verify the artifact next state
-func (a Artifact) ValidStateNextState(newState ArtifactStateENUM) error {
-	statesWithTransitions := map[ArtifactStateENUM]map[ArtifactStateENUM]bool{
-		ArtifactStateRecorded: {
-			ArtifactStateRecorded:      true,
-			ArtifactStateMissingObject: true,
-		},
-		ArtifactStateMissingObject: {
-			ArtifactStateRecorded:      true,
-			ArtifactStateMissingObject: true,
-		},
-	}
+/*
+SameVersionLimit whether the artifact's version limit is the same as the one given
 
-	availableNextStates, ok := statesWithTransitions[a.State]
-	if !ok {
-		return goutils.NewConsistencyError(fmt.Sprintf(
-			"artifact %s can't transition out of state '%s'", a.ID, a.State,
-		), nil, true)
-	}
+nil means no limit, so no limit is the same as nil, and is never the same as a set limit.
+Set limits compare by value, not by pointer.
 
-	if _, ok := availableNextStates[newState]; !ok {
-		return goutils.NewConsistencyError(fmt.Sprintf(
-			"artifact %s can't transition from '%s' to '%s'",
-			a.ID,
-			a.State,
-			newState,
-		), nil, true)
+	@param maxVersions *int - the version limit to compare against
+	@returns whether it is the artifact's version limit
+*/
+func (a Artifact) SameVersionLimit(maxVersions *int) bool {
+	if a.MaxVersions == nil || maxVersions == nil {
+		return a.MaxVersions == nil && maxVersions == nil
 	}
+	return *a.MaxVersions == *maxVersions
+}
 
-	return nil
+// HeadObjectStateENUM whether an artifact's HEAD version still has its storage object. A
+// listing filter uses all three values; an artifact itself is only ever `MISSING` or `PRESENT`.
+//
+// A version listing uses the same three values to filter on each version's own storage object.
+type HeadObjectStateENUM string
+
+const (
+	// HeadObjectStateMissing the HEAD version's bytes were lost, and it has no storage object
+	HeadObjectStateMissing HeadObjectStateENUM = "MISSING"
+
+	// HeadObjectStatePresent the HEAD version has its storage object
+	HeadObjectStatePresent HeadObjectStateENUM = "PRESENT"
+
+	// HeadObjectStateAny as a listing filter, either of the other two
+	HeadObjectStateAny HeadObjectStateENUM = "ANY"
+)
+
+// Values return list of valid HeadObjectStateENUM values
+func (HeadObjectStateENUM) Values() []HeadObjectStateENUM {
+	return []HeadObjectStateENUM{
+		HeadObjectStateMissing,
+		HeadObjectStatePresent,
+		HeadObjectStateAny,
+	}
+}
+
+// ArtifactWithHead an artifact together with its HEAD version, and the storage object holding
+// the HEAD's bytes
+type ArtifactWithHead struct {
+	Artifact
+
+	// Head the artifact's HEAD version
+	Head ArtifactVersion `json:"head"`
+
+	// HeadObject the storage object holding the HEAD version's bytes. nil when those bytes
+	// were lost: the storage object entry was deleted, and the HEAD version has no object.
+	HeadObject *StorageObject `json:"head_object"`
+}
+
+/*
+HeadObjectState whether the artifact's HEAD version still has its storage object
+
+	@returns `PRESENT` when it does, otherwise `MISSING`
+*/
+func (a ArtifactWithHead) HeadObjectState() HeadObjectStateENUM {
+	if a.HeadObject != nil {
+		return HeadObjectStatePresent
+	}
+	return HeadObjectStateMissing
 }

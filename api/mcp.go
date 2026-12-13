@@ -87,8 +87,8 @@ type MCPListWorkspacesParams struct {
 /*
 ToQueryFilter project the agent-facing listing options onto the persistence query filter.
 
-No state default is applied, unlike the artifact listing: a workspace has no quarantine state
-to keep out of an agent's way, and DESIGN §7.2 specifies none.
+No state default is applied, unlike the artifact listing: a workspace has no lost-content
+state to keep out of an agent's way, and DESIGN §7.2 specifies none.
 
 	@returns the equivalent persistence layer query filter
 */
@@ -108,8 +108,8 @@ func (p MCPListWorkspacesParams) ToQueryFilter() db.WorkspaceQueryFilter {
 // MCPListArtifactsParams parameters for the list_artifacts tool.
 //
 // Mirrors the REST listing filters, minus the ones an agent has no business driving: the
-// persistence filter also selects by artifact ID and by backing object key, either of which
-// would route around the name addressing this layer exists to confine (see DESIGN §3).
+// persistence filter also selects by artifact ID, which would route around the name addressing
+// this layer exists to confine (see DESIGN §3).
 type MCPListArtifactsParams struct {
 	// WorkspaceName name of the workspace whose artifacts to list
 	WorkspaceName string `json:"workspace_name" validate:"required,valid_name" jsonschema:"name of the workspace whose artifacts to list; can only contain alphanumeric characters, - and _"`
@@ -117,8 +117,8 @@ type MCPListArtifactsParams struct {
 	// ArtifactNames restrict the listing to these exact artifact names
 	ArtifactNames []string `json:"artifact_names,omitempty" validate:"omitempty,dive,valid_name" jsonschema:"restrict the listing to these exact artifact names, each of which can only contain alphanumeric characters, - and _; omit to list every artifact in the workspace"`
 
-	// States restrict the listing to artifacts in one of these states
-	States []models.ArtifactStateENUM `json:"states,omitempty" validate:"omitempty,dive,artifact_state" jsonschema:"restrict the listing to artifacts in one of these states; omitting this lists only RECORDED artifacts, which is almost always what is wanted. RECORDED: the artifact is registered and its content is stored, the normal usable state. MISSING_OBJECT: the artifact's stored content is gone and only its metadata remains, a quarantine state - ask for it when investigating a missing artifact, not to work with one."`
+	// State restrict the listing by whether the artifact's content is stored
+	State *models.HeadObjectStateENUM `json:"state,omitempty" validate:"omitempty,head_object_state" jsonschema:"restrict the listing by whether the artifact's content is stored; omitting this lists only PRESENT artifacts, which is almost always what is wanted. PRESENT: the artifact's content is stored, the normal usable state. MISSING: the artifact's stored content is gone and only its metadata remains - ask for it when investigating a missing artifact, not to work with one. ANY: both."`
 
 	// Limit max number of artifacts to return
 	Limit *int `json:"limit,omitempty" validate:"omitempty,gt=0" jsonschema:"max number of artifacts to return; must be > 0. Omit to return every match."`
@@ -133,24 +133,24 @@ The parent workspace is not carried here: the persistence layer scopes the listi
 workspace ID passed alongside the filter, so the tool handler resolves the workspace name and
 hands that over separately.
 
-An empty state selection means "artifacts in every state" at the persistence layer, so the
-`RECORDED` default is applied HERE rather than left empty - an agent that never asked about
-quarantined entries should not be shown them (see DESIGN §7.1).
+An unset state means `ANY` at the persistence layer, so the `PRESENT` default is applied HERE
+rather than left unset - an agent that never asked about lost content should not be shown it
+(see DESIGN §7.1).
 
 	@returns the equivalent persistence layer query filter
 */
 func (p MCPListArtifactsParams) ToQueryFilter() db.ArtifactQueryFilter {
-	states := p.States
-	if len(states) == 0 {
-		states = []models.ArtifactStateENUM{models.ArtifactStateRecorded}
+	state := models.HeadObjectStatePresent
+	if p.State != nil {
+		state = *p.State
 	}
 
 	return db.ArtifactQueryFilter{
 		CommonListEntryQueryFilter: db.CommonListEntryQueryFilter{
 			Limit: p.Limit, Offset: p.Offset,
 		},
-		TargetNames:    p.ArtifactNames,
-		ArtifactStates: states,
+		TargetNames:     p.ArtifactNames,
+		HeadObjectState: state,
 	}
 }
 
@@ -300,7 +300,7 @@ type MCPEditTextArtifactParams struct {
 //
 // These are deliberately NARROW projections of the `models` types rather than the types
 // themselves. An agent's whole job here is to pick a workspace and find an artifact by name;
-// the entry ULIDs, the backing object key, the derived volume name, and the volume
+// the entry ULIDs, the object keys, the derived volume name, and the volume
 // provisioning metadata are none of its business and would only invite it to reason about
 // identifiers it must not use (see DESIGN §3).
 //
@@ -397,8 +397,8 @@ type MCPArtifactListEntry struct {
 	// Description the artifact's description, null when it has none
 	Description *string `json:"description" jsonschema:"the artifact's description, null when it has none"`
 
-	// State of the artifact
-	State models.ArtifactStateENUM `json:"state" jsonschema:"state of the artifact. RECORDED: the artifact is registered and its content is stored, the normal usable state. MISSING_OBJECT: the artifact's stored content is gone and only its metadata remains, a quarantine state - such an artifact cannot be downloaded, though replacing its content restores it."`
+	// State whether the artifact's content is stored
+	State models.HeadObjectStateENUM `json:"state" jsonschema:"whether the artifact's content is stored, PRESENT or MISSING. PRESENT: the content is stored, the normal usable state. MISSING: the stored content is gone and only its metadata remains - such an artifact cannot be downloaded or read, though replacing its content restores it."`
 
 	// Revision content revision of the artifact
 	Revision int64 `json:"revision" jsonschema:"content revision of the artifact: 1 when created, and one higher after every content change. A strict edit passes it to edit_text_artifact as base_revision."`
@@ -419,16 +419,16 @@ response.
 
 The slice is always allocated, for the reason given on NewMCPListWorkspacesResp.
 
-	@param artifacts []models.Artifact - the artifacts to project
+	@param artifacts []models.ArtifactWithHead - the artifacts to project
 	@returns the tool response
 */
-func NewMCPListArtifactsResp(artifacts []models.Artifact) MCPListArtifactsResp {
+func NewMCPListArtifactsResp(artifacts []models.ArtifactWithHead) MCPListArtifactsResp {
 	entries := make([]MCPArtifactListEntry, len(artifacts))
 	for idx, artifact := range artifacts {
 		entries[idx] = MCPArtifactListEntry{
 			Name:        artifact.Name,
 			Description: artifact.Description,
-			State:       artifact.State,
+			State:       artifact.HeadObjectState(),
 			Revision:    artifact.Revision,
 			UpdatedAt:   artifact.UpdatedAt,
 		}
@@ -663,7 +663,7 @@ func NewMCPHandler(
 	// Register the enumerated schema for every models ENUM that can appear in a tool's input, so
 	// the tool schemas advertise the permitted members rather than a bare string. Keep this list
 	// in lock-step with the const blocks in the models package.
-	goutils.MCPInstallEnumSchema[models.ArtifactStateENUM](&handler.MCPHandler)
+	goutils.MCPInstallEnumSchema[models.HeadObjectStateENUM](&handler.MCPHandler)
 	goutils.MCPInstallEnumSchema[models.SystemEventTypeENUM](&handler.MCPHandler)
 	goutils.MCPInstallEnumSchema[models.TextLineEndingENUM](&handler.MCPHandler)
 	goutils.MCPInstallEnumSchema[models.WorkspaceVolumeStateENUM](&handler.MCPHandler)
@@ -748,15 +748,15 @@ artifact this is also the pre-sidecar existence check DESIGN §7.3 calls for.
 */
 func (h MCPHandler) resolveArtifact(
 	ctxt context.Context, workspaceName string, artifactName string,
-) (models.Workspace, models.Artifact, error) {
+) (models.Workspace, models.ArtifactWithHead, error) {
 	workspaceEntry, err := h.resolveWorkspace(ctxt, workspaceName)
 	if err != nil {
-		return models.Workspace{}, models.Artifact{}, err
+		return models.Workspace{}, models.ArtifactWithHead{}, err
 	}
 
 	artifactEntry, err := h.artifactMgr.GetArtifactByName(ctxt, workspaceEntry, artifactName, nil)
 	if err != nil {
-		return models.Workspace{}, models.Artifact{}, err
+		return models.Workspace{}, models.ArtifactWithHead{}, err
 	}
 
 	return workspaceEntry, artifactEntry, nil

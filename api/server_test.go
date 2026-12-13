@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/alwitt/cairn/api"
+	"github.com/alwitt/cairn/db"
 	mockartifact "github.com/alwitt/cairn/mocks/artifact"
 	mockdb "github.com/alwitt/cairn/mocks/db"
 	mockworkspace "github.com/alwitt/cairn/mocks/workspace"
@@ -15,6 +16,7 @@ import (
 	"github.com/alwitt/goutils"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 )
 
 // unitTestAPIPathPrefix the endpoint path prefix the harness server is built with.
@@ -34,6 +36,21 @@ without exercising anything.
 	@returns the running test server
 */
 func buildUnitTestAPIServer(t *testing.T, mcpConfig models.MCPAPIConfig) *httptest.Server {
+	return buildUnitTestAPIServerWith(t, mcpConfig, mockartifact.NewManager(t))
+}
+
+/*
+buildUnitTestAPIServerWith build the harness server over the given artifact manager mock, so a
+test can arrange the calls a request routed through the real router should reach.
+
+	@param t *testing.T - the running test
+	@param mcpConfig models.MCPAPIConfig - the MCP endpoint settings to build with
+	@param artifacts *mockartifact.Manager - the artifact manager the server drives
+	@returns the running test server
+*/
+func buildUnitTestAPIServerWith(
+	t *testing.T, mcpConfig models.MCPAPIConfig, artifacts *mockartifact.Manager,
+) *httptest.Server {
 	assert := assert.New(t)
 
 	httpServer, err := api.BuildHTTPServer(
@@ -59,7 +76,7 @@ func buildUnitTestAPIServer(t *testing.T, mcpConfig models.MCPAPIConfig) *httpte
 		},
 		mockdb.NewClient(t),
 		mockworkspace.NewManager(t),
-		mockartifact.NewManager(t),
+		artifacts,
 		mockartifact.NewOperator(t),
 		nil,
 	)
@@ -163,7 +180,7 @@ func TestBuildHTTPServerMCPEndpoint(t *testing.T) {
 
 // TestBuildHTTPServerMCPRebindGuard validates both settings of the DNS rebinding guard against
 // the topology it actually concerns: a loopback connection carrying a public `Host` header,
-// which is what a same-host reverse proxy produces (see DESIGN §2.4).
+// which is what a same-host reverse proxy produces (see DESIGN §2.6).
 func TestBuildHTTPServerMCPRebindGuard(t *testing.T) {
 	// Case 1: with the guard on, a non-loopback Host over the loopback test listener is refused.
 	t.Run("refuses a non-loopback Host when enabled", func(t *testing.T) {
@@ -226,4 +243,94 @@ func TestBuildHTTPServerRESTUnaffectedByMCP(t *testing.T) {
 		assert.Equal(http.StatusOK, response.StatusCode, "MCP config %+v", mcpConfig)
 		assert.Nil(response.Body.Close())
 	}
+}
+
+// TestBuildHTTPServerArtifactVersionRoutes validates that the version endpoints, and the version
+// limit endpoint, are reached through the real router, with the path IDs and query parameters
+// they need. The routes nest under the per-artifact route, so each must reach its own handler
+// rather than an artifact level one.
+func TestBuildHTTPServerArtifactVersionRoutes(t *testing.T) {
+	assert := assert.New(t)
+
+	artifacts := mockartifact.NewManager(t)
+	testServer := buildUnitTestAPIServerWith(t, models.MCPAPIConfig{Enable: false}, artifacts)
+	base := testServer.URL + unitTestAPIPathPrefix + "/v1/artifacts/"
+
+	entry := models.ArtifactWithHead{
+		Artifact: models.Artifact{ID: "artifact-0", CurrentVersionID: "version-0", Revision: 1},
+	}
+	version := models.ArtifactVersionWithObject{
+		ArtifactVersion: models.ArtifactVersion{ID: "version-1", ArtifactID: entry.ID},
+	}
+
+	// helper: send a request, and return its status
+	send := func(method, url string) int {
+		req, err := http.NewRequest(method, url, nil)
+		assert.Nil(err)
+		response, err := http.DefaultClient.Do(req)
+		assert.Nil(err)
+		assert.Nil(response.Body.Close())
+		return response.StatusCode
+	}
+
+	// List the versions
+	artifacts.EXPECT().
+		ListArtifactVersions(mock.Anything, entry.ID, mock.Anything, nil).
+		Return(entry, []models.ArtifactVersionWithObject{version}, nil).
+		Once()
+	assert.Equal(http.StatusOK, send("GET", base+entry.ID+"/versions"))
+
+	// Fetch one version
+	artifacts.EXPECT().
+		GetArtifactVersion(mock.Anything, entry.ID, version.ID, nil).
+		Return(version, nil).
+		Once()
+	assert.Equal(http.StatusOK, send("GET", base+entry.ID+"/versions/"+version.ID))
+
+	// Move HEAD
+	artifacts.EXPECT().
+		MoveArtifactHead(mock.Anything, entry.ID, version.ID, (*int64)(nil), nil).
+		Return(entry, nil).
+		Once()
+	assert.Equal(
+		http.StatusOK, send("PUT", base+entry.ID+"/current-version?version="+version.ID),
+	)
+
+	// Set the version limit
+	maxVersions := 2
+	artifacts.EXPECT().
+		UpdateArtifactVersionLimit(mock.Anything, entry.ID, &maxVersions, nil).
+		Return(entry, nil).
+		Once()
+	assert.Equal(http.StatusOK, send("PUT", base+entry.ID+"/max-versions?max=2"))
+}
+
+// TestBuildHTTPServerStorageObjectRoutes validates that the storage object listing is reached
+// through the real router, with its query parameters, and that it takes only GET.
+func TestBuildHTTPServerStorageObjectRoutes(t *testing.T) {
+	assert := assert.New(t)
+
+	artifacts := mockartifact.NewManager(t)
+	testServer := buildUnitTestAPIServerWith(t, models.MCPAPIConfig{Enable: false}, artifacts)
+	base := testServer.URL + unitTestAPIPathPrefix + "/v1/objects"
+
+	// helper: send a request, and return its status
+	send := func(method, url string) int {
+		req, err := http.NewRequest(method, url, nil)
+		assert.Nil(err)
+		response, err := http.DefaultClient.Do(req)
+		assert.Nil(err)
+		assert.Nil(response.Body.Close())
+		return response.StatusCode
+	}
+
+	// List the unused objects
+	artifacts.EXPECT().
+		ListStorageObjects(mock.Anything, db.StorageObjectQueryFilter{UnusedOnly: true}, nil).
+		Return([]models.StorageObject{}, nil).
+		Once()
+	assert.Equal(http.StatusOK, send("GET", base+"?unused"))
+
+	// No other method is routed
+	assert.Equal(http.StatusMethodNotAllowed, send("POST", base))
 }

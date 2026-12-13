@@ -74,7 +74,7 @@ func (h MCPHandler) registerDownloadArtifactTool(server *mcp.Server) error {
 		"Write an artifact's content into the workspace's persistent volume, so a tool running " +
 			"against that volume can read it. Performed synchronously - the file is in place when " +
 			"this returns. The destination's parent directory must already exist; it is NOT " +
-			"created for you. Only an artifact in the RECORDED state can be downloaded. " +
+			"created for you. Only an artifact whose content is stored (state PRESENT) can be downloaded. " +
 			mcpVolumeMountNote
 
 	return goutils.MCPAddTool(
@@ -103,7 +103,7 @@ func (h MCPHandler) registerDownloadArtifactTool(server *mcp.Server) error {
 			}
 
 			// The path check, the volume precondition, and the refusal to serve an artifact
-			// with no backing object all live in the operator, so none is repeated here (see
+			// whose content was lost all live in the operator, so none is repeated here (see
 			// DESIGN §7.5).
 			if err := h.artifactOperator.DownloadArtifact(
 				ctxt, workspaceEntry, artifactEntry, in.TargetPath,
@@ -189,7 +189,7 @@ func (h MCPHandler) registerUpdateArtifactTool(server *mcp.Server) error {
 		"Replace an EXISTING artifact's content with a file from the workspace's persistent " +
 			"volume. Performed synchronously. The artifact must already exist - use " +
 			"upload_artifact to create a new one. Its name and description are left as they " +
-			"are; only the content changes. This also repairs an artifact in the MISSING_OBJECT " +
+			"are; only the content changes. This also repairs an artifact in the MISSING " +
 			"state, whose stored content was lost. Do not modify the file while this runs; a " +
 			"file that changes mid-transfer fails the upload. " + mcpVolumeMountNote
 
@@ -348,7 +348,7 @@ const mcpTextToolNote = "No volume or transfer container is involved, so this wo
 func (h MCPHandler) registerReadTextArtifactTool(server *mcp.Server) error {
 	toolName := "read_text_artifact"
 	toolDescription :=
-		"Read lines of a plain text artifact straight into this result. Only a RECORDED " +
+		"Read lines of a plain text artifact straight into this result. Only a PRESENT " +
 			"artifact holding plain text - valid UTF-8, with no control characters other than " +
 			"tab and line breaks - can be read; use download_artifact for anything else. Lines " +
 			"come back with LF line endings, whatever the artifact uses. The content is the " +

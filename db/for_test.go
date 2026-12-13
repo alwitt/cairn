@@ -13,6 +13,8 @@ func DefineTables(_ context.Context, db *gorm.DB) error {
 	return db.AutoMigrate(
 		&WorkspaceEntry{},
 		&ArtifactEntry{},
+		&StorageObjectEntry{},
+		&ArtifactVersionEntry{},
 		&SystemEventAuditEntry{},
 	)
 }

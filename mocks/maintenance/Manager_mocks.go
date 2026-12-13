@@ -40,8 +40,8 @@ func (_m *Manager) EXPECT() *Manager_Expecter {
 }
 
 // DeleteOrphanedStagingObjects provides a mock function for the type Manager
-func (_mock *Manager) DeleteOrphanedStagingObjects(ctx context.Context, timestamp time.Time, workspaceID *string) (maintenance.StagingReapReport, error) {
-	ret := _mock.Called(ctx, timestamp, workspaceID)
+func (_mock *Manager) DeleteOrphanedStagingObjects(ctx context.Context, timestamp time.Time) (maintenance.StagingReapReport, error) {
+	ret := _mock.Called(ctx, timestamp)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DeleteOrphanedStagingObjects")
@@ -49,16 +49,16 @@ func (_mock *Manager) DeleteOrphanedStagingObjects(ctx context.Context, timestam
 
 	var r0 maintenance.StagingReapReport
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, time.Time, *string) (maintenance.StagingReapReport, error)); ok {
-		return returnFunc(ctx, timestamp, workspaceID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, time.Time) (maintenance.StagingReapReport, error)); ok {
+		return returnFunc(ctx, timestamp)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, time.Time, *string) maintenance.StagingReapReport); ok {
-		r0 = returnFunc(ctx, timestamp, workspaceID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, time.Time) maintenance.StagingReapReport); ok {
+		r0 = returnFunc(ctx, timestamp)
 	} else {
 		r0 = ret.Get(0).(maintenance.StagingReapReport)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, time.Time, *string) error); ok {
-		r1 = returnFunc(ctx, timestamp, workspaceID)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, time.Time) error); ok {
+		r1 = returnFunc(ctx, timestamp)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -73,12 +73,11 @@ type Manager_DeleteOrphanedStagingObjects_Call struct {
 // DeleteOrphanedStagingObjects is a helper method to define mock.On call
 //   - ctx context.Context
 //   - timestamp time.Time
-//   - workspaceID *string
-func (_e *Manager_Expecter) DeleteOrphanedStagingObjects(ctx interface{}, timestamp interface{}, workspaceID interface{}) *Manager_DeleteOrphanedStagingObjects_Call {
-	return &Manager_DeleteOrphanedStagingObjects_Call{Call: _e.mock.On("DeleteOrphanedStagingObjects", ctx, timestamp, workspaceID)}
+func (_e *Manager_Expecter) DeleteOrphanedStagingObjects(ctx interface{}, timestamp interface{}) *Manager_DeleteOrphanedStagingObjects_Call {
+	return &Manager_DeleteOrphanedStagingObjects_Call{Call: _e.mock.On("DeleteOrphanedStagingObjects", ctx, timestamp)}
 }
 
-func (_c *Manager_DeleteOrphanedStagingObjects_Call) Run(run func(ctx context.Context, timestamp time.Time, workspaceID *string)) *Manager_DeleteOrphanedStagingObjects_Call {
+func (_c *Manager_DeleteOrphanedStagingObjects_Call) Run(run func(ctx context.Context, timestamp time.Time)) *Manager_DeleteOrphanedStagingObjects_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -88,14 +87,9 @@ func (_c *Manager_DeleteOrphanedStagingObjects_Call) Run(run func(ctx context.Co
 		if args[1] != nil {
 			arg1 = args[1].(time.Time)
 		}
-		var arg2 *string
-		if args[2] != nil {
-			arg2 = args[2].(*string)
-		}
 		run(
 			arg0,
 			arg1,
-			arg2,
 		)
 	})
 	return _c
@@ -106,14 +100,80 @@ func (_c *Manager_DeleteOrphanedStagingObjects_Call) Return(stagingReapReport ma
 	return _c
 }
 
-func (_c *Manager_DeleteOrphanedStagingObjects_Call) RunAndReturn(run func(ctx context.Context, timestamp time.Time, workspaceID *string) (maintenance.StagingReapReport, error)) *Manager_DeleteOrphanedStagingObjects_Call {
+func (_c *Manager_DeleteOrphanedStagingObjects_Call) RunAndReturn(run func(ctx context.Context, timestamp time.Time) (maintenance.StagingReapReport, error)) *Manager_DeleteOrphanedStagingObjects_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DeleteUnreferencedStorageObjects provides a mock function for the type Manager
+func (_mock *Manager) DeleteUnreferencedStorageObjects(ctx context.Context, timestamp time.Time) (maintenance.UnreferencedObjectReapReport, error) {
+	ret := _mock.Called(ctx, timestamp)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DeleteUnreferencedStorageObjects")
+	}
+
+	var r0 maintenance.UnreferencedObjectReapReport
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, time.Time) (maintenance.UnreferencedObjectReapReport, error)); ok {
+		return returnFunc(ctx, timestamp)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, time.Time) maintenance.UnreferencedObjectReapReport); ok {
+		r0 = returnFunc(ctx, timestamp)
+	} else {
+		r0 = ret.Get(0).(maintenance.UnreferencedObjectReapReport)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, time.Time) error); ok {
+		r1 = returnFunc(ctx, timestamp)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Manager_DeleteUnreferencedStorageObjects_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteUnreferencedStorageObjects'
+type Manager_DeleteUnreferencedStorageObjects_Call struct {
+	*mock.Call
+}
+
+// DeleteUnreferencedStorageObjects is a helper method to define mock.On call
+//   - ctx context.Context
+//   - timestamp time.Time
+func (_e *Manager_Expecter) DeleteUnreferencedStorageObjects(ctx interface{}, timestamp interface{}) *Manager_DeleteUnreferencedStorageObjects_Call {
+	return &Manager_DeleteUnreferencedStorageObjects_Call{Call: _e.mock.On("DeleteUnreferencedStorageObjects", ctx, timestamp)}
+}
+
+func (_c *Manager_DeleteUnreferencedStorageObjects_Call) Run(run func(ctx context.Context, timestamp time.Time)) *Manager_DeleteUnreferencedStorageObjects_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 time.Time
+		if args[1] != nil {
+			arg1 = args[1].(time.Time)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Manager_DeleteUnreferencedStorageObjects_Call) Return(unreferencedObjectReapReport maintenance.UnreferencedObjectReapReport, err error) *Manager_DeleteUnreferencedStorageObjects_Call {
+	_c.Call.Return(unreferencedObjectReapReport, err)
+	return _c
+}
+
+func (_c *Manager_DeleteUnreferencedStorageObjects_Call) RunAndReturn(run func(ctx context.Context, timestamp time.Time) (maintenance.UnreferencedObjectReapReport, error)) *Manager_DeleteUnreferencedStorageObjects_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // ReconcileStorageObjects provides a mock function for the type Manager
-func (_mock *Manager) ReconcileStorageObjects(ctx context.Context, timestamp time.Time, workspaceID *string) (maintenance.StorageReconcileReport, error) {
-	ret := _mock.Called(ctx, timestamp, workspaceID)
+func (_mock *Manager) ReconcileStorageObjects(ctx context.Context, timestamp time.Time) (maintenance.StorageReconcileReport, error) {
+	ret := _mock.Called(ctx, timestamp)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ReconcileStorageObjects")
@@ -121,16 +181,16 @@ func (_mock *Manager) ReconcileStorageObjects(ctx context.Context, timestamp tim
 
 	var r0 maintenance.StorageReconcileReport
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, time.Time, *string) (maintenance.StorageReconcileReport, error)); ok {
-		return returnFunc(ctx, timestamp, workspaceID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, time.Time) (maintenance.StorageReconcileReport, error)); ok {
+		return returnFunc(ctx, timestamp)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, time.Time, *string) maintenance.StorageReconcileReport); ok {
-		r0 = returnFunc(ctx, timestamp, workspaceID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, time.Time) maintenance.StorageReconcileReport); ok {
+		r0 = returnFunc(ctx, timestamp)
 	} else {
 		r0 = ret.Get(0).(maintenance.StorageReconcileReport)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, time.Time, *string) error); ok {
-		r1 = returnFunc(ctx, timestamp, workspaceID)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, time.Time) error); ok {
+		r1 = returnFunc(ctx, timestamp)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -145,12 +205,11 @@ type Manager_ReconcileStorageObjects_Call struct {
 // ReconcileStorageObjects is a helper method to define mock.On call
 //   - ctx context.Context
 //   - timestamp time.Time
-//   - workspaceID *string
-func (_e *Manager_Expecter) ReconcileStorageObjects(ctx interface{}, timestamp interface{}, workspaceID interface{}) *Manager_ReconcileStorageObjects_Call {
-	return &Manager_ReconcileStorageObjects_Call{Call: _e.mock.On("ReconcileStorageObjects", ctx, timestamp, workspaceID)}
+func (_e *Manager_Expecter) ReconcileStorageObjects(ctx interface{}, timestamp interface{}) *Manager_ReconcileStorageObjects_Call {
+	return &Manager_ReconcileStorageObjects_Call{Call: _e.mock.On("ReconcileStorageObjects", ctx, timestamp)}
 }
 
-func (_c *Manager_ReconcileStorageObjects_Call) Run(run func(ctx context.Context, timestamp time.Time, workspaceID *string)) *Manager_ReconcileStorageObjects_Call {
+func (_c *Manager_ReconcileStorageObjects_Call) Run(run func(ctx context.Context, timestamp time.Time)) *Manager_ReconcileStorageObjects_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -160,14 +219,9 @@ func (_c *Manager_ReconcileStorageObjects_Call) Run(run func(ctx context.Context
 		if args[1] != nil {
 			arg1 = args[1].(time.Time)
 		}
-		var arg2 *string
-		if args[2] != nil {
-			arg2 = args[2].(*string)
-		}
 		run(
 			arg0,
 			arg1,
-			arg2,
 		)
 	})
 	return _c
@@ -178,7 +232,7 @@ func (_c *Manager_ReconcileStorageObjects_Call) Return(storageReconcileReport ma
 	return _c
 }
 
-func (_c *Manager_ReconcileStorageObjects_Call) RunAndReturn(run func(ctx context.Context, timestamp time.Time, workspaceID *string) (maintenance.StorageReconcileReport, error)) *Manager_ReconcileStorageObjects_Call {
+func (_c *Manager_ReconcileStorageObjects_Call) RunAndReturn(run func(ctx context.Context, timestamp time.Time) (maintenance.StorageReconcileReport, error)) *Manager_ReconcileStorageObjects_Call {
 	_c.Call.Return(run)
 	return _c
 }

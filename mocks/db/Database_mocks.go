@@ -105,6 +105,138 @@ func (_c *Database_DefineNewArtifact_Call) RunAndReturn(run func(ctx context.Con
 	return _c
 }
 
+// DefineNewArtifactVersion provides a mock function for the type Database
+func (_mock *Database) DefineNewArtifactVersion(ctx context.Context, params db.NewArtifactVersionParameter) (models.ArtifactVersion, error) {
+	ret := _mock.Called(ctx, params)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DefineNewArtifactVersion")
+	}
+
+	var r0 models.ArtifactVersion
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.NewArtifactVersionParameter) (models.ArtifactVersion, error)); ok {
+		return returnFunc(ctx, params)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.NewArtifactVersionParameter) models.ArtifactVersion); ok {
+		r0 = returnFunc(ctx, params)
+	} else {
+		r0 = ret.Get(0).(models.ArtifactVersion)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, db.NewArtifactVersionParameter) error); ok {
+		r1 = returnFunc(ctx, params)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_DefineNewArtifactVersion_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DefineNewArtifactVersion'
+type Database_DefineNewArtifactVersion_Call struct {
+	*mock.Call
+}
+
+// DefineNewArtifactVersion is a helper method to define mock.On call
+//   - ctx context.Context
+//   - params db.NewArtifactVersionParameter
+func (_e *Database_Expecter) DefineNewArtifactVersion(ctx interface{}, params interface{}) *Database_DefineNewArtifactVersion_Call {
+	return &Database_DefineNewArtifactVersion_Call{Call: _e.mock.On("DefineNewArtifactVersion", ctx, params)}
+}
+
+func (_c *Database_DefineNewArtifactVersion_Call) Run(run func(ctx context.Context, params db.NewArtifactVersionParameter)) *Database_DefineNewArtifactVersion_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 db.NewArtifactVersionParameter
+		if args[1] != nil {
+			arg1 = args[1].(db.NewArtifactVersionParameter)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_DefineNewArtifactVersion_Call) Return(artifactVersion models.ArtifactVersion, err error) *Database_DefineNewArtifactVersion_Call {
+	_c.Call.Return(artifactVersion, err)
+	return _c
+}
+
+func (_c *Database_DefineNewArtifactVersion_Call) RunAndReturn(run func(ctx context.Context, params db.NewArtifactVersionParameter) (models.ArtifactVersion, error)) *Database_DefineNewArtifactVersion_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DefineNewStorageObject provides a mock function for the type Database
+func (_mock *Database) DefineNewStorageObject(ctx context.Context, params db.NewStorageObjectParameter) (models.StorageObject, error) {
+	ret := _mock.Called(ctx, params)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DefineNewStorageObject")
+	}
+
+	var r0 models.StorageObject
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.NewStorageObjectParameter) (models.StorageObject, error)); ok {
+		return returnFunc(ctx, params)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.NewStorageObjectParameter) models.StorageObject); ok {
+		r0 = returnFunc(ctx, params)
+	} else {
+		r0 = ret.Get(0).(models.StorageObject)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, db.NewStorageObjectParameter) error); ok {
+		r1 = returnFunc(ctx, params)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_DefineNewStorageObject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DefineNewStorageObject'
+type Database_DefineNewStorageObject_Call struct {
+	*mock.Call
+}
+
+// DefineNewStorageObject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - params db.NewStorageObjectParameter
+func (_e *Database_Expecter) DefineNewStorageObject(ctx interface{}, params interface{}) *Database_DefineNewStorageObject_Call {
+	return &Database_DefineNewStorageObject_Call{Call: _e.mock.On("DefineNewStorageObject", ctx, params)}
+}
+
+func (_c *Database_DefineNewStorageObject_Call) Run(run func(ctx context.Context, params db.NewStorageObjectParameter)) *Database_DefineNewStorageObject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 db.NewStorageObjectParameter
+		if args[1] != nil {
+			arg1 = args[1].(db.NewStorageObjectParameter)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_DefineNewStorageObject_Call) Return(storageObject models.StorageObject, err error) *Database_DefineNewStorageObject_Call {
+	_c.Call.Return(storageObject, err)
+	return _c
+}
+
+func (_c *Database_DefineNewStorageObject_Call) RunAndReturn(run func(ctx context.Context, params db.NewStorageObjectParameter) (models.StorageObject, error)) *Database_DefineNewStorageObject_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // DefineNewWorkspace provides a mock function for the type Database
 func (_mock *Database) DefineNewWorkspace(ctx context.Context, params db.NewWorkspaceParameter) (models.Workspace, error) {
 	ret := _mock.Called(ctx, params)
@@ -224,6 +356,129 @@ func (_c *Database_DeleteArtifact_Call) Return(err error) *Database_DeleteArtifa
 }
 
 func (_c *Database_DeleteArtifact_Call) RunAndReturn(run func(ctx context.Context, artifactID string) error) *Database_DeleteArtifact_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DeleteMissingStorageObject provides a mock function for the type Database
+func (_mock *Database) DeleteMissingStorageObject(ctx context.Context, objectID string) (bool, error) {
+	ret := _mock.Called(ctx, objectID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DeleteMissingStorageObject")
+	}
+
+	var r0 bool
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (bool, error)); ok {
+		return returnFunc(ctx, objectID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) bool); ok {
+		r0 = returnFunc(ctx, objectID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, objectID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_DeleteMissingStorageObject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteMissingStorageObject'
+type Database_DeleteMissingStorageObject_Call struct {
+	*mock.Call
+}
+
+// DeleteMissingStorageObject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - objectID string
+func (_e *Database_Expecter) DeleteMissingStorageObject(ctx interface{}, objectID interface{}) *Database_DeleteMissingStorageObject_Call {
+	return &Database_DeleteMissingStorageObject_Call{Call: _e.mock.On("DeleteMissingStorageObject", ctx, objectID)}
+}
+
+func (_c *Database_DeleteMissingStorageObject_Call) Run(run func(ctx context.Context, objectID string)) *Database_DeleteMissingStorageObject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_DeleteMissingStorageObject_Call) Return(b bool, err error) *Database_DeleteMissingStorageObject_Call {
+	_c.Call.Return(b, err)
+	return _c
+}
+
+func (_c *Database_DeleteMissingStorageObject_Call) RunAndReturn(run func(ctx context.Context, objectID string) (bool, error)) *Database_DeleteMissingStorageObject_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DeleteStorageObject provides a mock function for the type Database
+func (_mock *Database) DeleteStorageObject(ctx context.Context, objectID string) error {
+	ret := _mock.Called(ctx, objectID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DeleteStorageObject")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) error); ok {
+		r0 = returnFunc(ctx, objectID)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// Database_DeleteStorageObject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteStorageObject'
+type Database_DeleteStorageObject_Call struct {
+	*mock.Call
+}
+
+// DeleteStorageObject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - objectID string
+func (_e *Database_Expecter) DeleteStorageObject(ctx interface{}, objectID interface{}) *Database_DeleteStorageObject_Call {
+	return &Database_DeleteStorageObject_Call{Call: _e.mock.On("DeleteStorageObject", ctx, objectID)}
+}
+
+func (_c *Database_DeleteStorageObject_Call) Run(run func(ctx context.Context, objectID string)) *Database_DeleteStorageObject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_DeleteStorageObject_Call) Return(err error) *Database_DeleteStorageObject_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *Database_DeleteStorageObject_Call) RunAndReturn(run func(ctx context.Context, objectID string) error) *Database_DeleteStorageObject_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -423,6 +678,408 @@ func (_c *Database_GetArtifactByName_Call) RunAndReturn(run func(ctx context.Con
 	return _c
 }
 
+// GetArtifactByNameWithHead provides a mock function for the type Database
+func (_mock *Database) GetArtifactByNameWithHead(ctx context.Context, workspaceID string, name string) (models.ArtifactWithHead, error) {
+	ret := _mock.Called(ctx, workspaceID, name)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetArtifactByNameWithHead")
+	}
+
+	var r0 models.ArtifactWithHead
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (models.ArtifactWithHead, error)); ok {
+		return returnFunc(ctx, workspaceID, name)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) models.ArtifactWithHead); ok {
+		r0 = returnFunc(ctx, workspaceID, name)
+	} else {
+		r0 = ret.Get(0).(models.ArtifactWithHead)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
+		r1 = returnFunc(ctx, workspaceID, name)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_GetArtifactByNameWithHead_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetArtifactByNameWithHead'
+type Database_GetArtifactByNameWithHead_Call struct {
+	*mock.Call
+}
+
+// GetArtifactByNameWithHead is a helper method to define mock.On call
+//   - ctx context.Context
+//   - workspaceID string
+//   - name string
+func (_e *Database_Expecter) GetArtifactByNameWithHead(ctx interface{}, workspaceID interface{}, name interface{}) *Database_GetArtifactByNameWithHead_Call {
+	return &Database_GetArtifactByNameWithHead_Call{Call: _e.mock.On("GetArtifactByNameWithHead", ctx, workspaceID, name)}
+}
+
+func (_c *Database_GetArtifactByNameWithHead_Call) Run(run func(ctx context.Context, workspaceID string, name string)) *Database_GetArtifactByNameWithHead_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_GetArtifactByNameWithHead_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Database_GetArtifactByNameWithHead_Call {
+	_c.Call.Return(artifactWithHead, err)
+	return _c
+}
+
+func (_c *Database_GetArtifactByNameWithHead_Call) RunAndReturn(run func(ctx context.Context, workspaceID string, name string) (models.ArtifactWithHead, error)) *Database_GetArtifactByNameWithHead_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetArtifactVersion provides a mock function for the type Database
+func (_mock *Database) GetArtifactVersion(ctx context.Context, versionID string) (models.ArtifactVersion, error) {
+	ret := _mock.Called(ctx, versionID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetArtifactVersion")
+	}
+
+	var r0 models.ArtifactVersion
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (models.ArtifactVersion, error)); ok {
+		return returnFunc(ctx, versionID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) models.ArtifactVersion); ok {
+		r0 = returnFunc(ctx, versionID)
+	} else {
+		r0 = ret.Get(0).(models.ArtifactVersion)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, versionID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_GetArtifactVersion_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetArtifactVersion'
+type Database_GetArtifactVersion_Call struct {
+	*mock.Call
+}
+
+// GetArtifactVersion is a helper method to define mock.On call
+//   - ctx context.Context
+//   - versionID string
+func (_e *Database_Expecter) GetArtifactVersion(ctx interface{}, versionID interface{}) *Database_GetArtifactVersion_Call {
+	return &Database_GetArtifactVersion_Call{Call: _e.mock.On("GetArtifactVersion", ctx, versionID)}
+}
+
+func (_c *Database_GetArtifactVersion_Call) Run(run func(ctx context.Context, versionID string)) *Database_GetArtifactVersion_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_GetArtifactVersion_Call) Return(artifactVersion models.ArtifactVersion, err error) *Database_GetArtifactVersion_Call {
+	_c.Call.Return(artifactVersion, err)
+	return _c
+}
+
+func (_c *Database_GetArtifactVersion_Call) RunAndReturn(run func(ctx context.Context, versionID string) (models.ArtifactVersion, error)) *Database_GetArtifactVersion_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetArtifactVersionWithObject provides a mock function for the type Database
+func (_mock *Database) GetArtifactVersionWithObject(ctx context.Context, versionID string) (models.ArtifactVersionWithObject, error) {
+	ret := _mock.Called(ctx, versionID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetArtifactVersionWithObject")
+	}
+
+	var r0 models.ArtifactVersionWithObject
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (models.ArtifactVersionWithObject, error)); ok {
+		return returnFunc(ctx, versionID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) models.ArtifactVersionWithObject); ok {
+		r0 = returnFunc(ctx, versionID)
+	} else {
+		r0 = ret.Get(0).(models.ArtifactVersionWithObject)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, versionID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_GetArtifactVersionWithObject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetArtifactVersionWithObject'
+type Database_GetArtifactVersionWithObject_Call struct {
+	*mock.Call
+}
+
+// GetArtifactVersionWithObject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - versionID string
+func (_e *Database_Expecter) GetArtifactVersionWithObject(ctx interface{}, versionID interface{}) *Database_GetArtifactVersionWithObject_Call {
+	return &Database_GetArtifactVersionWithObject_Call{Call: _e.mock.On("GetArtifactVersionWithObject", ctx, versionID)}
+}
+
+func (_c *Database_GetArtifactVersionWithObject_Call) Run(run func(ctx context.Context, versionID string)) *Database_GetArtifactVersionWithObject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_GetArtifactVersionWithObject_Call) Return(artifactVersionWithObject models.ArtifactVersionWithObject, err error) *Database_GetArtifactVersionWithObject_Call {
+	_c.Call.Return(artifactVersionWithObject, err)
+	return _c
+}
+
+func (_c *Database_GetArtifactVersionWithObject_Call) RunAndReturn(run func(ctx context.Context, versionID string) (models.ArtifactVersionWithObject, error)) *Database_GetArtifactVersionWithObject_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetArtifactWithHead provides a mock function for the type Database
+func (_mock *Database) GetArtifactWithHead(ctx context.Context, artifactID string) (models.ArtifactWithHead, error) {
+	ret := _mock.Called(ctx, artifactID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetArtifactWithHead")
+	}
+
+	var r0 models.ArtifactWithHead
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (models.ArtifactWithHead, error)); ok {
+		return returnFunc(ctx, artifactID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) models.ArtifactWithHead); ok {
+		r0 = returnFunc(ctx, artifactID)
+	} else {
+		r0 = ret.Get(0).(models.ArtifactWithHead)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, artifactID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_GetArtifactWithHead_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetArtifactWithHead'
+type Database_GetArtifactWithHead_Call struct {
+	*mock.Call
+}
+
+// GetArtifactWithHead is a helper method to define mock.On call
+//   - ctx context.Context
+//   - artifactID string
+func (_e *Database_Expecter) GetArtifactWithHead(ctx interface{}, artifactID interface{}) *Database_GetArtifactWithHead_Call {
+	return &Database_GetArtifactWithHead_Call{Call: _e.mock.On("GetArtifactWithHead", ctx, artifactID)}
+}
+
+func (_c *Database_GetArtifactWithHead_Call) Run(run func(ctx context.Context, artifactID string)) *Database_GetArtifactWithHead_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_GetArtifactWithHead_Call) Return(artifactWithHead models.ArtifactWithHead, err error) *Database_GetArtifactWithHead_Call {
+	_c.Call.Return(artifactWithHead, err)
+	return _c
+}
+
+func (_c *Database_GetArtifactWithHead_Call) RunAndReturn(run func(ctx context.Context, artifactID string) (models.ArtifactWithHead, error)) *Database_GetArtifactWithHead_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetStorageObject provides a mock function for the type Database
+func (_mock *Database) GetStorageObject(ctx context.Context, objectID string) (models.StorageObject, error) {
+	ret := _mock.Called(ctx, objectID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetStorageObject")
+	}
+
+	var r0 models.StorageObject
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (models.StorageObject, error)); ok {
+		return returnFunc(ctx, objectID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) models.StorageObject); ok {
+		r0 = returnFunc(ctx, objectID)
+	} else {
+		r0 = ret.Get(0).(models.StorageObject)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, objectID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_GetStorageObject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetStorageObject'
+type Database_GetStorageObject_Call struct {
+	*mock.Call
+}
+
+// GetStorageObject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - objectID string
+func (_e *Database_Expecter) GetStorageObject(ctx interface{}, objectID interface{}) *Database_GetStorageObject_Call {
+	return &Database_GetStorageObject_Call{Call: _e.mock.On("GetStorageObject", ctx, objectID)}
+}
+
+func (_c *Database_GetStorageObject_Call) Run(run func(ctx context.Context, objectID string)) *Database_GetStorageObject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_GetStorageObject_Call) Return(storageObject models.StorageObject, err error) *Database_GetStorageObject_Call {
+	_c.Call.Return(storageObject, err)
+	return _c
+}
+
+func (_c *Database_GetStorageObject_Call) RunAndReturn(run func(ctx context.Context, objectID string) (models.StorageObject, error)) *Database_GetStorageObject_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetStorageObjectByChecksum provides a mock function for the type Database
+func (_mock *Database) GetStorageObjectByChecksum(ctx context.Context, checksum string) (models.StorageObject, error) {
+	ret := _mock.Called(ctx, checksum)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetStorageObjectByChecksum")
+	}
+
+	var r0 models.StorageObject
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (models.StorageObject, error)); ok {
+		return returnFunc(ctx, checksum)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) models.StorageObject); ok {
+		r0 = returnFunc(ctx, checksum)
+	} else {
+		r0 = ret.Get(0).(models.StorageObject)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, checksum)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_GetStorageObjectByChecksum_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetStorageObjectByChecksum'
+type Database_GetStorageObjectByChecksum_Call struct {
+	*mock.Call
+}
+
+// GetStorageObjectByChecksum is a helper method to define mock.On call
+//   - ctx context.Context
+//   - checksum string
+func (_e *Database_Expecter) GetStorageObjectByChecksum(ctx interface{}, checksum interface{}) *Database_GetStorageObjectByChecksum_Call {
+	return &Database_GetStorageObjectByChecksum_Call{Call: _e.mock.On("GetStorageObjectByChecksum", ctx, checksum)}
+}
+
+func (_c *Database_GetStorageObjectByChecksum_Call) Run(run func(ctx context.Context, checksum string)) *Database_GetStorageObjectByChecksum_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_GetStorageObjectByChecksum_Call) Return(storageObject models.StorageObject, err error) *Database_GetStorageObjectByChecksum_Call {
+	_c.Call.Return(storageObject, err)
+	return _c
+}
+
+func (_c *Database_GetStorageObjectByChecksum_Call) RunAndReturn(run func(ctx context.Context, checksum string) (models.StorageObject, error)) *Database_GetStorageObjectByChecksum_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GetWorkspace provides a mock function for the type Database
 func (_mock *Database) GetWorkspace(ctx context.Context, workspaceID string) (models.Workspace, error) {
 	ret := _mock.Called(ctx, workspaceID)
@@ -555,6 +1212,142 @@ func (_c *Database_GetWorkspaceByName_Call) RunAndReturn(run func(ctx context.Co
 	return _c
 }
 
+// ListArtifactVersions provides a mock function for the type Database
+func (_mock *Database) ListArtifactVersions(ctx context.Context, filters db.ArtifactVersionQueryFilter) ([]models.ArtifactVersion, error) {
+	ret := _mock.Called(ctx, filters)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListArtifactVersions")
+	}
+
+	var r0 []models.ArtifactVersion
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.ArtifactVersionQueryFilter) ([]models.ArtifactVersion, error)); ok {
+		return returnFunc(ctx, filters)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.ArtifactVersionQueryFilter) []models.ArtifactVersion); ok {
+		r0 = returnFunc(ctx, filters)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]models.ArtifactVersion)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, db.ArtifactVersionQueryFilter) error); ok {
+		r1 = returnFunc(ctx, filters)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_ListArtifactVersions_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListArtifactVersions'
+type Database_ListArtifactVersions_Call struct {
+	*mock.Call
+}
+
+// ListArtifactVersions is a helper method to define mock.On call
+//   - ctx context.Context
+//   - filters db.ArtifactVersionQueryFilter
+func (_e *Database_Expecter) ListArtifactVersions(ctx interface{}, filters interface{}) *Database_ListArtifactVersions_Call {
+	return &Database_ListArtifactVersions_Call{Call: _e.mock.On("ListArtifactVersions", ctx, filters)}
+}
+
+func (_c *Database_ListArtifactVersions_Call) Run(run func(ctx context.Context, filters db.ArtifactVersionQueryFilter)) *Database_ListArtifactVersions_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 db.ArtifactVersionQueryFilter
+		if args[1] != nil {
+			arg1 = args[1].(db.ArtifactVersionQueryFilter)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_ListArtifactVersions_Call) Return(artifactVersions []models.ArtifactVersion, err error) *Database_ListArtifactVersions_Call {
+	_c.Call.Return(artifactVersions, err)
+	return _c
+}
+
+func (_c *Database_ListArtifactVersions_Call) RunAndReturn(run func(ctx context.Context, filters db.ArtifactVersionQueryFilter) ([]models.ArtifactVersion, error)) *Database_ListArtifactVersions_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListArtifactVersionsWithObject provides a mock function for the type Database
+func (_mock *Database) ListArtifactVersionsWithObject(ctx context.Context, filters db.ArtifactVersionQueryFilter) ([]models.ArtifactVersionWithObject, error) {
+	ret := _mock.Called(ctx, filters)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListArtifactVersionsWithObject")
+	}
+
+	var r0 []models.ArtifactVersionWithObject
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.ArtifactVersionQueryFilter) ([]models.ArtifactVersionWithObject, error)); ok {
+		return returnFunc(ctx, filters)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.ArtifactVersionQueryFilter) []models.ArtifactVersionWithObject); ok {
+		r0 = returnFunc(ctx, filters)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]models.ArtifactVersionWithObject)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, db.ArtifactVersionQueryFilter) error); ok {
+		r1 = returnFunc(ctx, filters)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_ListArtifactVersionsWithObject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListArtifactVersionsWithObject'
+type Database_ListArtifactVersionsWithObject_Call struct {
+	*mock.Call
+}
+
+// ListArtifactVersionsWithObject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - filters db.ArtifactVersionQueryFilter
+func (_e *Database_Expecter) ListArtifactVersionsWithObject(ctx interface{}, filters interface{}) *Database_ListArtifactVersionsWithObject_Call {
+	return &Database_ListArtifactVersionsWithObject_Call{Call: _e.mock.On("ListArtifactVersionsWithObject", ctx, filters)}
+}
+
+func (_c *Database_ListArtifactVersionsWithObject_Call) Run(run func(ctx context.Context, filters db.ArtifactVersionQueryFilter)) *Database_ListArtifactVersionsWithObject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 db.ArtifactVersionQueryFilter
+		if args[1] != nil {
+			arg1 = args[1].(db.ArtifactVersionQueryFilter)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_ListArtifactVersionsWithObject_Call) Return(artifactVersionWithObjects []models.ArtifactVersionWithObject, err error) *Database_ListArtifactVersionsWithObject_Call {
+	_c.Call.Return(artifactVersionWithObjects, err)
+	return _c
+}
+
+func (_c *Database_ListArtifactVersionsWithObject_Call) RunAndReturn(run func(ctx context.Context, filters db.ArtifactVersionQueryFilter) ([]models.ArtifactVersionWithObject, error)) *Database_ListArtifactVersionsWithObject_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListArtifacts provides a mock function for the type Database
 func (_mock *Database) ListArtifacts(ctx context.Context, filters db.ArtifactQueryFilter) ([]models.Artifact, error) {
 	ret := _mock.Called(ctx, filters)
@@ -623,6 +1416,142 @@ func (_c *Database_ListArtifacts_Call) RunAndReturn(run func(ctx context.Context
 	return _c
 }
 
+// ListArtifactsWithHead provides a mock function for the type Database
+func (_mock *Database) ListArtifactsWithHead(ctx context.Context, filters db.ArtifactQueryFilter) ([]models.ArtifactWithHead, error) {
+	ret := _mock.Called(ctx, filters)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListArtifactsWithHead")
+	}
+
+	var r0 []models.ArtifactWithHead
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.ArtifactQueryFilter) ([]models.ArtifactWithHead, error)); ok {
+		return returnFunc(ctx, filters)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.ArtifactQueryFilter) []models.ArtifactWithHead); ok {
+		r0 = returnFunc(ctx, filters)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]models.ArtifactWithHead)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, db.ArtifactQueryFilter) error); ok {
+		r1 = returnFunc(ctx, filters)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_ListArtifactsWithHead_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListArtifactsWithHead'
+type Database_ListArtifactsWithHead_Call struct {
+	*mock.Call
+}
+
+// ListArtifactsWithHead is a helper method to define mock.On call
+//   - ctx context.Context
+//   - filters db.ArtifactQueryFilter
+func (_e *Database_Expecter) ListArtifactsWithHead(ctx interface{}, filters interface{}) *Database_ListArtifactsWithHead_Call {
+	return &Database_ListArtifactsWithHead_Call{Call: _e.mock.On("ListArtifactsWithHead", ctx, filters)}
+}
+
+func (_c *Database_ListArtifactsWithHead_Call) Run(run func(ctx context.Context, filters db.ArtifactQueryFilter)) *Database_ListArtifactsWithHead_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 db.ArtifactQueryFilter
+		if args[1] != nil {
+			arg1 = args[1].(db.ArtifactQueryFilter)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_ListArtifactsWithHead_Call) Return(artifactWithHeads []models.ArtifactWithHead, err error) *Database_ListArtifactsWithHead_Call {
+	_c.Call.Return(artifactWithHeads, err)
+	return _c
+}
+
+func (_c *Database_ListArtifactsWithHead_Call) RunAndReturn(run func(ctx context.Context, filters db.ArtifactQueryFilter) ([]models.ArtifactWithHead, error)) *Database_ListArtifactsWithHead_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListStorageObjects provides a mock function for the type Database
+func (_mock *Database) ListStorageObjects(ctx context.Context, filters db.StorageObjectQueryFilter) ([]models.StorageObject, error) {
+	ret := _mock.Called(ctx, filters)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListStorageObjects")
+	}
+
+	var r0 []models.StorageObject
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.StorageObjectQueryFilter) ([]models.StorageObject, error)); ok {
+		return returnFunc(ctx, filters)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, db.StorageObjectQueryFilter) []models.StorageObject); ok {
+		r0 = returnFunc(ctx, filters)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]models.StorageObject)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, db.StorageObjectQueryFilter) error); ok {
+		r1 = returnFunc(ctx, filters)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_ListStorageObjects_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListStorageObjects'
+type Database_ListStorageObjects_Call struct {
+	*mock.Call
+}
+
+// ListStorageObjects is a helper method to define mock.On call
+//   - ctx context.Context
+//   - filters db.StorageObjectQueryFilter
+func (_e *Database_Expecter) ListStorageObjects(ctx interface{}, filters interface{}) *Database_ListStorageObjects_Call {
+	return &Database_ListStorageObjects_Call{Call: _e.mock.On("ListStorageObjects", ctx, filters)}
+}
+
+func (_c *Database_ListStorageObjects_Call) Run(run func(ctx context.Context, filters db.StorageObjectQueryFilter)) *Database_ListStorageObjects_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 db.StorageObjectQueryFilter
+		if args[1] != nil {
+			arg1 = args[1].(db.StorageObjectQueryFilter)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_ListStorageObjects_Call) Return(storageObjects []models.StorageObject, err error) *Database_ListStorageObjects_Call {
+	_c.Call.Return(storageObjects, err)
+	return _c
+}
+
+func (_c *Database_ListStorageObjects_Call) RunAndReturn(run func(ctx context.Context, filters db.StorageObjectQueryFilter) ([]models.StorageObject, error)) *Database_ListStorageObjects_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListSystemEvents provides a mock function for the type Database
 func (_mock *Database) ListSystemEvents(ctx context.Context, filters db.SystemEventQueryFilter) ([]models.SystemEventAudit, error) {
 	ret := _mock.Called(ctx, filters)
@@ -687,6 +1616,80 @@ func (_c *Database_ListSystemEvents_Call) Return(systemEventAudits []models.Syst
 }
 
 func (_c *Database_ListSystemEvents_Call) RunAndReturn(run func(ctx context.Context, filters db.SystemEventQueryFilter) ([]models.SystemEventAudit, error)) *Database_ListSystemEvents_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListVersionsOfArtifact provides a mock function for the type Database
+func (_mock *Database) ListVersionsOfArtifact(ctx context.Context, artifactID string, filters db.ArtifactVersionQueryFilter) ([]models.ArtifactVersion, error) {
+	ret := _mock.Called(ctx, artifactID, filters)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListVersionsOfArtifact")
+	}
+
+	var r0 []models.ArtifactVersion
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, db.ArtifactVersionQueryFilter) ([]models.ArtifactVersion, error)); ok {
+		return returnFunc(ctx, artifactID, filters)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, db.ArtifactVersionQueryFilter) []models.ArtifactVersion); ok {
+		r0 = returnFunc(ctx, artifactID, filters)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]models.ArtifactVersion)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, db.ArtifactVersionQueryFilter) error); ok {
+		r1 = returnFunc(ctx, artifactID, filters)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_ListVersionsOfArtifact_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListVersionsOfArtifact'
+type Database_ListVersionsOfArtifact_Call struct {
+	*mock.Call
+}
+
+// ListVersionsOfArtifact is a helper method to define mock.On call
+//   - ctx context.Context
+//   - artifactID string
+//   - filters db.ArtifactVersionQueryFilter
+func (_e *Database_Expecter) ListVersionsOfArtifact(ctx interface{}, artifactID interface{}, filters interface{}) *Database_ListVersionsOfArtifact_Call {
+	return &Database_ListVersionsOfArtifact_Call{Call: _e.mock.On("ListVersionsOfArtifact", ctx, artifactID, filters)}
+}
+
+func (_c *Database_ListVersionsOfArtifact_Call) Run(run func(ctx context.Context, artifactID string, filters db.ArtifactVersionQueryFilter)) *Database_ListVersionsOfArtifact_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 db.ArtifactVersionQueryFilter
+		if args[2] != nil {
+			arg2 = args[2].(db.ArtifactVersionQueryFilter)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_ListVersionsOfArtifact_Call) Return(artifactVersions []models.ArtifactVersion, err error) *Database_ListVersionsOfArtifact_Call {
+	_c.Call.Return(artifactVersions, err)
+	return _c
+}
+
+func (_c *Database_ListVersionsOfArtifact_Call) RunAndReturn(run func(ctx context.Context, artifactID string, filters db.ArtifactVersionQueryFilter) ([]models.ArtifactVersion, error)) *Database_ListVersionsOfArtifact_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -833,63 +1836,6 @@ func (_c *Database_ListWorkspaces_Call) RunAndReturn(run func(ctx context.Contex
 	return _c
 }
 
-// MarkArtifactMissingObject provides a mock function for the type Database
-func (_mock *Database) MarkArtifactMissingObject(ctx context.Context, artifactID string) error {
-	ret := _mock.Called(ctx, artifactID)
-
-	if len(ret) == 0 {
-		panic("no return value specified for MarkArtifactMissingObject")
-	}
-
-	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) error); ok {
-		r0 = returnFunc(ctx, artifactID)
-	} else {
-		r0 = ret.Error(0)
-	}
-	return r0
-}
-
-// Database_MarkArtifactMissingObject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'MarkArtifactMissingObject'
-type Database_MarkArtifactMissingObject_Call struct {
-	*mock.Call
-}
-
-// MarkArtifactMissingObject is a helper method to define mock.On call
-//   - ctx context.Context
-//   - artifactID string
-func (_e *Database_Expecter) MarkArtifactMissingObject(ctx interface{}, artifactID interface{}) *Database_MarkArtifactMissingObject_Call {
-	return &Database_MarkArtifactMissingObject_Call{Call: _e.mock.On("MarkArtifactMissingObject", ctx, artifactID)}
-}
-
-func (_c *Database_MarkArtifactMissingObject_Call) Run(run func(ctx context.Context, artifactID string)) *Database_MarkArtifactMissingObject_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		var arg0 context.Context
-		if args[0] != nil {
-			arg0 = args[0].(context.Context)
-		}
-		var arg1 string
-		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		run(
-			arg0,
-			arg1,
-		)
-	})
-	return _c
-}
-
-func (_c *Database_MarkArtifactMissingObject_Call) Return(err error) *Database_MarkArtifactMissingObject_Call {
-	_c.Call.Return(err)
-	return _c
-}
-
-func (_c *Database_MarkArtifactMissingObject_Call) RunAndReturn(run func(ctx context.Context, artifactID string) error) *Database_MarkArtifactMissingObject_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // MarkWorkspaceVolumeNone provides a mock function for the type Database
 func (_mock *Database) MarkWorkspaceVolumeNone(ctx context.Context, workspaceID string) error {
 	ret := _mock.Called(ctx, workspaceID)
@@ -1000,6 +1946,75 @@ func (_c *Database_MarkWorkspaceVolumeReady_Call) Return(err error) *Database_Ma
 }
 
 func (_c *Database_MarkWorkspaceVolumeReady_Call) RunAndReturn(run func(ctx context.Context, workspaceID string) error) *Database_MarkWorkspaceVolumeReady_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// MoveArtifactHead provides a mock function for the type Database
+func (_mock *Database) MoveArtifactHead(ctx context.Context, artifactID string, versionID string, expectedRevision *int64) error {
+	ret := _mock.Called(ctx, artifactID, versionID, expectedRevision)
+
+	if len(ret) == 0 {
+		panic("no return value specified for MoveArtifactHead")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, *int64) error); ok {
+		r0 = returnFunc(ctx, artifactID, versionID, expectedRevision)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// Database_MoveArtifactHead_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'MoveArtifactHead'
+type Database_MoveArtifactHead_Call struct {
+	*mock.Call
+}
+
+// MoveArtifactHead is a helper method to define mock.On call
+//   - ctx context.Context
+//   - artifactID string
+//   - versionID string
+//   - expectedRevision *int64
+func (_e *Database_Expecter) MoveArtifactHead(ctx interface{}, artifactID interface{}, versionID interface{}, expectedRevision interface{}) *Database_MoveArtifactHead_Call {
+	return &Database_MoveArtifactHead_Call{Call: _e.mock.On("MoveArtifactHead", ctx, artifactID, versionID, expectedRevision)}
+}
+
+func (_c *Database_MoveArtifactHead_Call) Run(run func(ctx context.Context, artifactID string, versionID string, expectedRevision *int64)) *Database_MoveArtifactHead_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 *int64
+		if args[3] != nil {
+			arg3 = args[3].(*int64)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_MoveArtifactHead_Call) Return(err error) *Database_MoveArtifactHead_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *Database_MoveArtifactHead_Call) RunAndReturn(run func(ctx context.Context, artifactID string, versionID string, expectedRevision *int64) error) *Database_MoveArtifactHead_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1175,16 +2190,16 @@ func (_c *Database_UpdateArtifactName_Call) RunAndReturn(run func(ctx context.Co
 }
 
 // UpdateArtifactObject provides a mock function for the type Database
-func (_mock *Database) UpdateArtifactObject(ctx context.Context, artifactID string, objectKey string, mimeType string, size int64, expectedRevision *int64) error {
-	ret := _mock.Called(ctx, artifactID, objectKey, mimeType, size, expectedRevision)
+func (_mock *Database) UpdateArtifactObject(ctx context.Context, artifactID string, objectID string, expectedRevision *int64) error {
+	ret := _mock.Called(ctx, artifactID, objectID, expectedRevision)
 
 	if len(ret) == 0 {
 		panic("no return value specified for UpdateArtifactObject")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, int64, *int64) error); ok {
-		r0 = returnFunc(ctx, artifactID, objectKey, mimeType, size, expectedRevision)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, *int64) error); ok {
+		r0 = returnFunc(ctx, artifactID, objectID, expectedRevision)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -1199,15 +2214,13 @@ type Database_UpdateArtifactObject_Call struct {
 // UpdateArtifactObject is a helper method to define mock.On call
 //   - ctx context.Context
 //   - artifactID string
-//   - objectKey string
-//   - mimeType string
-//   - size int64
+//   - objectID string
 //   - expectedRevision *int64
-func (_e *Database_Expecter) UpdateArtifactObject(ctx interface{}, artifactID interface{}, objectKey interface{}, mimeType interface{}, size interface{}, expectedRevision interface{}) *Database_UpdateArtifactObject_Call {
-	return &Database_UpdateArtifactObject_Call{Call: _e.mock.On("UpdateArtifactObject", ctx, artifactID, objectKey, mimeType, size, expectedRevision)}
+func (_e *Database_Expecter) UpdateArtifactObject(ctx interface{}, artifactID interface{}, objectID interface{}, expectedRevision interface{}) *Database_UpdateArtifactObject_Call {
+	return &Database_UpdateArtifactObject_Call{Call: _e.mock.On("UpdateArtifactObject", ctx, artifactID, objectID, expectedRevision)}
 }
 
-func (_c *Database_UpdateArtifactObject_Call) Run(run func(ctx context.Context, artifactID string, objectKey string, mimeType string, size int64, expectedRevision *int64)) *Database_UpdateArtifactObject_Call {
+func (_c *Database_UpdateArtifactObject_Call) Run(run func(ctx context.Context, artifactID string, objectID string, expectedRevision *int64)) *Database_UpdateArtifactObject_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -1221,25 +2234,15 @@ func (_c *Database_UpdateArtifactObject_Call) Run(run func(ctx context.Context, 
 		if args[2] != nil {
 			arg2 = args[2].(string)
 		}
-		var arg3 string
+		var arg3 *int64
 		if args[3] != nil {
-			arg3 = args[3].(string)
-		}
-		var arg4 int64
-		if args[4] != nil {
-			arg4 = args[4].(int64)
-		}
-		var arg5 *int64
-		if args[5] != nil {
-			arg5 = args[5].(*int64)
+			arg3 = args[3].(*int64)
 		}
 		run(
 			arg0,
 			arg1,
 			arg2,
 			arg3,
-			arg4,
-			arg5,
 		)
 	})
 	return _c
@@ -1250,7 +2253,70 @@ func (_c *Database_UpdateArtifactObject_Call) Return(err error) *Database_Update
 	return _c
 }
 
-func (_c *Database_UpdateArtifactObject_Call) RunAndReturn(run func(ctx context.Context, artifactID string, objectKey string, mimeType string, size int64, expectedRevision *int64) error) *Database_UpdateArtifactObject_Call {
+func (_c *Database_UpdateArtifactObject_Call) RunAndReturn(run func(ctx context.Context, artifactID string, objectID string, expectedRevision *int64) error) *Database_UpdateArtifactObject_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// UpdateArtifactVersionLimit provides a mock function for the type Database
+func (_mock *Database) UpdateArtifactVersionLimit(ctx context.Context, artifactID string, maxVersions *int) error {
+	ret := _mock.Called(ctx, artifactID, maxVersions)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateArtifactVersionLimit")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *int) error); ok {
+		r0 = returnFunc(ctx, artifactID, maxVersions)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// Database_UpdateArtifactVersionLimit_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateArtifactVersionLimit'
+type Database_UpdateArtifactVersionLimit_Call struct {
+	*mock.Call
+}
+
+// UpdateArtifactVersionLimit is a helper method to define mock.On call
+//   - ctx context.Context
+//   - artifactID string
+//   - maxVersions *int
+func (_e *Database_Expecter) UpdateArtifactVersionLimit(ctx interface{}, artifactID interface{}, maxVersions interface{}) *Database_UpdateArtifactVersionLimit_Call {
+	return &Database_UpdateArtifactVersionLimit_Call{Call: _e.mock.On("UpdateArtifactVersionLimit", ctx, artifactID, maxVersions)}
+}
+
+func (_c *Database_UpdateArtifactVersionLimit_Call) Run(run func(ctx context.Context, artifactID string, maxVersions *int)) *Database_UpdateArtifactVersionLimit_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 *int
+		if args[2] != nil {
+			arg2 = args[2].(*int)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_UpdateArtifactVersionLimit_Call) Return(err error) *Database_UpdateArtifactVersionLimit_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *Database_UpdateArtifactVersionLimit_Call) RunAndReturn(run func(ctx context.Context, artifactID string, maxVersions *int) error) *Database_UpdateArtifactVersionLimit_Call {
 	_c.Call.Return(run)
 	return _c
 }

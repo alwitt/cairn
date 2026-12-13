@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +49,216 @@ const (
 	// unitTestTextMaxAttempts the text read / edit attempt limit the harness manager is
 	// configured with
 	unitTestTextMaxAttempts = 3
+	// unitTestStagedChecksum the SHA-256 checksum, base64 encoded, the object store reports for a
+	// staged object. The manager records it on the storage object, and refuses a staged object
+	// without one, so every staged object that gets past the size cap carries it.
+	unitTestStagedChecksum = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
 )
+
+/*
+expectStorageObjectRecorded arrange `DefineNewStorageObject` once, recording the parameters it is
+given and returning a storage object built from them.
+
+	@param mockDatabase *mockdb.Database - the database the content write runs against
+	@returns the parameters the manager recorded, and the storage object it got back; both are
+	    filled in when the call happens
+*/
+func expectStorageObjectRecorded(
+	mockDatabase *mockdb.Database,
+) (*db.NewStorageObjectParameter, *models.StorageObject) {
+	params := &db.NewStorageObjectParameter{}
+	object := &models.StorageObject{ID: ulid.Make().String()}
+	mockDatabase.EXPECT().
+		DefineNewStorageObject(mock.Anything, mock.Anything).
+		RunAndReturn(
+			func(
+				_ context.Context, got db.NewStorageObjectParameter,
+			) (models.StorageObject, error) {
+				*params = got
+				object.ObjectKey = got.ObjectKey
+				object.Size = got.Size
+				object.MIMEType = got.MIMEType
+				object.Checksum = got.Checksum
+				return *object, nil
+			},
+		).
+		Once()
+	return params, object
+}
+
+/*
+expectChecksumLookup arrange, once, the checksum lookup that runs before the copy.
+
+	@param mockDatabase *mockdb.Database - the database the lookup runs against
+	@param stored *models.StorageObject - the storage object already holding the content, or nil
+	    when cairn does not hold it yet
+*/
+func expectChecksumLookup(mockDatabase *mockdb.Database, stored *models.StorageObject) {
+	lookup := mockDatabase.EXPECT().
+		GetStorageObjectByChecksum(mock.Anything, unitTestStagedChecksum)
+	if stored == nil {
+		lookup.Return(
+			models.StorageObject{},
+			goutils.NewNotFoundError("no storage object holds this checksum", nil, true),
+		).Once()
+		return
+	}
+	lookup.Return(*stored, nil).Once()
+}
+
+// expectContentNotStored arrange the checksum lookup that runs before the copy, in its own
+// transaction, finding no storage object. The content is then sniffed, copied and recorded.
+func expectContentNotStored(mocks unitTestManagerMocks, mockDatabase *mockdb.Database) {
+	mocks.persistence.EXPECT().
+		UseDatabaseInTransaction(mock.Anything, mock.Anything).
+		RunAndReturn(runTxForManager(mockDatabase)).
+		Once()
+	expectChecksumLookup(mockDatabase, nil)
+}
+
+/*
+expectStoredVersionLookup arrange, in its own transaction, a content update's lookup of the
+artifact's versions holding the staged checksum.
+
+	@param mocks unitTestManagerMocks - the harness mocks
+	@param mockDatabase *mockdb.Database - the database the lookup runs against
+	@param artifactID string - the artifact being updated
+	@param versions []models.ArtifactVersionWithObject - the versions the lookup finds, oldest
+	    first
+*/
+func expectStoredVersionLookup(
+	mocks unitTestManagerMocks,
+	mockDatabase *mockdb.Database,
+	artifactID string,
+	versions []models.ArtifactVersionWithObject,
+) {
+	mocks.persistence.EXPECT().
+		UseDatabaseInTransaction(mock.Anything, mock.Anything).
+		RunAndReturn(runTxForManager(mockDatabase)).
+		Once()
+	mockDatabase.EXPECT().
+		ListArtifactVersionsWithObject(mock.Anything, db.ArtifactVersionQueryFilter{
+			ArtifactID: &artifactID, Checksums: []string{unitTestStagedChecksum},
+		}).
+		Return(versions, nil).
+		Once()
+}
+
+// expectNoStoredVersion arrange a content update's version lookup finding no version of the
+// artifact that holds the staged content. The update then goes on to the storage object lookup.
+func expectNoStoredVersion(
+	mocks unitTestManagerMocks, mockDatabase *mockdb.Database, artifactID string,
+) {
+	expectStoredVersionLookup(mocks, mockDatabase, artifactID, []models.ArtifactVersionWithObject{})
+}
+
+/*
+expectArtifactCreated arrange the rest of a registration's transaction: `DefineNewArtifact`, then
+the read-back of the new artifact with its HEAD, which returns `created`.
+
+	@param mockDatabase *mockdb.Database - the database the registration runs against
+	@param created models.ArtifactWithHead - the artifact the registration reads back
+	@returns the parameters the manager defined the artifact with; filled in when the call happens
+*/
+func expectArtifactCreated(
+	mockDatabase *mockdb.Database, created models.ArtifactWithHead,
+) *db.NewArtifactParameter {
+	params := &db.NewArtifactParameter{}
+	mockDatabase.EXPECT().
+		DefineNewArtifact(mock.Anything, mock.Anything).
+		Run(func(_ context.Context, got db.NewArtifactParameter) { *params = got }).
+		Return(created.Artifact, nil).
+		Once()
+	mockDatabase.EXPECT().
+		GetArtifactWithHead(mock.Anything, created.ID).
+		Return(created, nil).
+		Once()
+	return params
+}
+
+// recordedHeadMove the arguments a content update moved the artifact's HEAD with.
+type recordedHeadMove struct {
+	artifactID       string
+	objectID         string
+	expectedRevision *int64
+}
+
+/*
+expectArtifactUpdated arrange the rest of a content update's transaction: `UpdateArtifactObject`,
+then the read-back of the artifact with its new HEAD, which returns `updated`.
+
+	@param mockDatabase *mockdb.Database - the database the update runs against
+	@param updated models.ArtifactWithHead - the artifact the update reads back
+	@returns the arguments the HEAD was moved with; filled in when the call happens
+*/
+func expectArtifactUpdated(
+	mockDatabase *mockdb.Database, updated models.ArtifactWithHead,
+) *recordedHeadMove {
+	moved := &recordedHeadMove{}
+	mockDatabase.EXPECT().
+		UpdateArtifactObject(mock.Anything, updated.ID, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, artifactID string, objectID string, expectedRevision *int64) {
+			moved.artifactID = artifactID
+			moved.objectID = objectID
+			moved.expectedRevision = expectedRevision
+		}).
+		Return(nil).
+		Once()
+	mockDatabase.EXPECT().
+		GetArtifactWithHead(mock.Anything, updated.ID).
+		Return(updated, nil).
+		Once()
+	return moved
+}
+
+// recordedVersionMove the arguments a content update moved HEAD to an existing version with.
+type recordedVersionMove struct {
+	versionID        string
+	expectedRevision *int64
+}
+
+/*
+expectHeadMovedToVersion arrange the rest of a content update whose content a version already
+holds: `MoveArtifactHead`, which reports moveErr, then on success the read-back of the artifact,
+which returns `updated`.
+
+	@param mockDatabase *mockdb.Database - the database the update runs against
+	@param updated models.ArtifactWithHead - the artifact the update reads back
+	@param moveErr error - what the HEAD move reports
+	@returns the arguments HEAD was moved with; filled in when the call happens
+*/
+func expectHeadMovedToVersion(
+	mockDatabase *mockdb.Database, updated models.ArtifactWithHead, moveErr error,
+) *recordedVersionMove {
+	moved := &recordedVersionMove{}
+	mockDatabase.EXPECT().
+		MoveArtifactHead(mock.Anything, updated.ID, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, _ string, versionID string, expectedRevision *int64) {
+			moved.versionID = versionID
+			moved.expectedRevision = expectedRevision
+		}).
+		Return(moveErr).
+		Once()
+	if moveErr == nil {
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, updated.ID).
+			Return(updated, nil).
+			Once()
+	}
+	return moved
+}
+
+// withHeadAt the entry an artifact has once HEAD moves to one of its versions: HEAD is that
+// version, one revision higher.
+func withHeadAt(
+	entry models.ArtifactWithHead, version models.ArtifactVersionWithObject,
+) models.ArtifactWithHead {
+	entry.CurrentVersionID = version.ID
+	entry.Head = version.ArtifactVersion
+	entry.HeadObject = version.Object
+	entry.Revision++
+	return entry
+}
 
 // unitTestStoreConfig build the storage config the harness manager is constructed with.
 func unitTestStoreConfig() models.ArtifactStorageConfig {
@@ -456,8 +666,9 @@ type registerFixture struct {
 	mockDatabase  *mockdb.Database
 }
 
-// expectSuccessfulRegistration arrange the full happy-path chain: stat, sniff, copy, insert, and
-// the best-effort staging delete. `copiedKey` receives the final key the copy targeted.
+// expectSuccessfulRegistration arrange the object store side of a successful registration:
+// stat, sniff, copy, and the best-effort staging delete. The transaction is left to each case.
+// `copiedKey` receives the final key the copy targeted.
 func expectSuccessfulRegistration(
 	t *testing.T, mocks unitTestManagerMocks, copiedKey *string,
 ) registerFixture {
@@ -472,7 +683,12 @@ func expectSuccessfulRegistration(
 
 	mocks.s3.EXPECT().
 		GetObjectStat(mock.Anything, unitTestBucket, fixture.stagingObjKey).
-		Return(goutils.S3ObjectStat{Size: int64(len(fixture.content))}, nil).
+		Return(
+			goutils.S3ObjectStat{
+				Size: int64(len(fixture.content)), CheckSum: unitTestStagedChecksum,
+			},
+			nil,
+		).
 		Once()
 
 	mocks.s3.EXPECT().
@@ -511,7 +727,9 @@ func expectSuccessfulRegistration(
 }
 
 // TestManagerRegisterNewArtifact validates the register path: the staging-key ownership guard,
-// the authoritative size cap, the server-side sniff, and the copy-then-insert ordering.
+// the authoritative size cap, the required checksum, the checksum lookup before the copy, the
+// server-side sniff, the copy-then-insert ordering, and the storage object the new artifact's
+// first version points at.
 func TestManagerRegisterNewArtifact(t *testing.T) {
 	log.SetLevel(log.DebugLevel)
 
@@ -522,22 +740,12 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		var copiedKey string
 		fixture := expectSuccessfulRegistration(t, mocks, &copiedKey)
 		description := "a described artifact"
-		expected := models.Artifact{
-			ID:          ulid.Make().String(),
-			WorkspaceID: fixture.workspace.ID,
-			Name:        "report-txt",
-			State:       models.ArtifactStateRecorded,
-		}
+		expected := sampleArtifact(fixture.workspace, "report-txt")
 
-		var recorded db.NewArtifactParameter
-		fixture.mockDatabase.EXPECT().
-			DefineNewArtifact(mock.Anything, mock.Anything).
-			Run(func(_ context.Context, params db.NewArtifactParameter) {
-				recorded = params
-			}).
-			Return(expected, nil).
-			Once()
+		stored, object := expectStorageObjectRecorded(fixture.mockDatabase)
+		recorded := expectArtifactCreated(fixture.mockDatabase, expected)
 
+		expectContentNotStored(mocks, fixture.mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(fixture.mockDatabase)).
@@ -553,27 +761,29 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		)
 
 		assert.Nil(err)
+		// The artifact comes back as read after the insert, with its HEAD.
 		assert.Equal(expected, entry)
 
-		// The entry must describe the object that was actually copied, measured server-side -
-		// not anything the caller asserted.
+		// The new artifact's first version points at the storage object just recorded.
 		assert.Equal(fixture.workspace.ID, recorded.WorkspaceID)
 		assert.Equal("report-txt", recorded.Name)
 		assert.Equal(&description, recorded.Description)
-		assert.Equal(copiedKey, recorded.ObjectKey)
-		assert.Equal(fixture.mimeType, recorded.MIMEType)
-		assert.Equal(int64(len(fixture.content)), recorded.Size)
+		assert.Equal(object.ID, recorded.ObjectID)
 
-		// The final key is a fresh key under the storage prefix, never the staging key.
-		assert.True(
-			strings.HasPrefix(
-				recorded.ObjectKey,
-				fmt.Sprintf("%s/%s/", unitTestStorePrefix, fixture.workspace.ID),
-			),
-			"final key '%s' must be scoped to workspace %s",
-			recorded.ObjectKey, fixture.workspace.ID,
+		// The storage object must describe the object that was actually copied, measured
+		// server-side - not anything the caller asserted.
+		assert.Equal(copiedKey, stored.ObjectKey)
+		assert.Equal(fixture.mimeType, stored.MIMEType)
+		assert.Equal(int64(len(fixture.content)), stored.Size)
+		assert.Equal(unitTestStagedChecksum, stored.Checksum)
+
+		// The final key is a fresh key directly under the storage prefix, never the staging key.
+		// It carries no workspace ID, because the object can be shared across workspaces.
+		assert.Equal(
+			unitTestStorePrefix, path.Dir(stored.ObjectKey),
+			"final key '%s' must sit directly under the store prefix", stored.ObjectKey,
 		)
-		assert.NotEqual(fixture.stagingObjKey, recorded.ObjectKey)
+		assert.NotEqual(fixture.stagingObjKey, stored.ObjectKey)
 	})
 
 	t.Run("sniffs only the leading bytes and closes the body", func(t *testing.T) {
@@ -589,7 +799,10 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: int64(len(content))}, nil).
+			Return(
+				goutils.S3ObjectStat{Size: int64(len(content)), CheckSum: unitTestStagedChecksum},
+				nil,
+			).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -616,10 +829,9 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 			Once()
 
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().
-			DefineNewArtifact(mock.Anything, mock.Anything).
-			Return(models.Artifact{ID: ulid.Make().String()}, nil).
-			Once()
+		expectStorageObjectRecorded(mockDatabase)
+		expectArtifactCreated(mockDatabase, sampleArtifact(workspace, "big-blob"))
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -646,10 +858,9 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		fixture := expectSuccessfulRegistration(t, mocks, &copiedKey)
 
 		mockDatabase := fixture.mockDatabase
-		mockDatabase.EXPECT().
-			DefineNewArtifact(mock.Anything, mock.Anything).
-			Return(models.Artifact{ID: ulid.Make().String()}, nil).
-			Once()
+		expectStorageObjectRecorded(mockDatabase)
+		expectArtifactCreated(mockDatabase, sampleArtifact(fixture.workspace, "short"))
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -673,10 +884,9 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		fixture := expectSuccessfulRegistration(t, mocks, &copiedKey)
 
 		activeSession := mockdb.NewDatabase(t)
-		activeSession.EXPECT().
-			DefineNewArtifact(mock.Anything, mock.Anything).
-			Return(models.Artifact{ID: ulid.Make().String()}, nil).
-			Once()
+		expectChecksumLookup(activeSession, nil)
+		expectStorageObjectRecorded(activeSession)
+		expectArtifactCreated(activeSession, sampleArtifact(fixture.workspace, "in-session"))
 
 		// No UseDatabaseInTransaction expectation: with an active session the manager must
 		// reuse the caller's transaction rather than opening its own.
@@ -706,7 +916,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		)
 
 		assertBadInputError(assert, err)
-		assert.Equal(models.Artifact{}, entry)
+		assert.Equal(models.ArtifactWithHead{}, entry)
 	})
 
 	t.Run("rejects a key merely prefixed by the workspace ID", func(t *testing.T) {
@@ -725,7 +935,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		)
 
 		assertBadInputError(assert, err)
-		assert.Equal(models.Artifact{}, entry)
+		assert.Equal(models.ArtifactWithHead{}, entry)
 	})
 
 	t.Run("rejects a staged object over the cap before copying", func(t *testing.T) {
@@ -748,7 +958,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		)
 
 		assertBadInputError(assert, err)
-		assert.Equal(models.Artifact{}, entry)
+		assert.Equal(models.ArtifactWithHead{}, entry)
 	})
 
 	t.Run("surfaces an object store client acquisition failure", func(t *testing.T) {
@@ -770,7 +980,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		)
 
 		assertManagerError(assert, err, acquireErr)
-		assert.Equal(models.Artifact{}, entry)
+		assert.Equal(models.ArtifactWithHead{}, entry)
 	})
 
 	t.Run("surfaces a stat failure", func(t *testing.T) {
@@ -791,7 +1001,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		)
 
 		assertManagerError(assert, err, storeErr)
-		assert.Equal(models.Artifact{}, entry)
+		assert.Equal(models.ArtifactWithHead{}, entry)
 	})
 
 	t.Run("surfaces a sniff read failure", func(t *testing.T) {
@@ -804,8 +1014,9 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 16}, nil).
+			Return(goutils.S3ObjectStat{Size: 16, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
+		expectContentNotStored(mocks, mockdb.NewDatabase(t))
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
 			Return(goutils.S3ObjectStat{}, nil, storeErr).
@@ -818,7 +1029,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		)
 
 		assertManagerError(assert, err, storeErr)
-		assert.Equal(models.Artifact{}, entry)
+		assert.Equal(models.ArtifactWithHead{}, entry)
 	})
 
 	t.Run("surfaces a copy failure without recording an entry", func(t *testing.T) {
@@ -832,8 +1043,9 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
+		expectContentNotStored(mocks, mockdb.NewDatabase(t))
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
 			Return(goutils.S3ObjectStat{}, newFakeObjectReader([]byte("contents")), nil).
@@ -850,14 +1062,15 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 			Return(storeErr).
 			Once()
 
-		// No DefineNewArtifact expectation: inserting after a failed copy would leave a row
-		// pointing at nothing, which the ordering exists to prevent (see DESIGN §6.1).
+		// No DefineNewStorageObject or DefineNewArtifact expectation: recording after a failed
+		// copy would leave a row pointing at nothing, which the ordering exists to prevent (see
+		// DESIGN §6.1).
 		entry, err := manager.RegisterNewArtifact(
 			context.Background(), workspace, stagingObjKey, "uncopied", nil, nil,
 		)
 
 		assertManagerError(assert, err, storeErr)
-		assert.Equal(models.Artifact{}, entry)
+		assert.Equal(models.ArtifactWithHead{}, entry)
 	})
 
 	t.Run("surfaces an insert failure and leaves the staging object", func(t *testing.T) {
@@ -871,7 +1084,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -890,17 +1103,21 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 			Once()
 
 		mockDatabase := mockdb.NewDatabase(t)
+		expectStorageObjectRecorded(mockDatabase)
 		mockDatabase.EXPECT().
 			DefineNewArtifact(mock.Anything, mock.Anything).
 			Return(models.Artifact{}, dbErr).
 			Once()
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
 			Once()
 
-		// No DeleteObject expectation: the staging cleanup is reached only after a successful
-		// insert, so a failed one leaves both objects for the maintenance sweep to reclaim.
+		// No GetArtifactWithHead or DeleteObject expectation: the read-back and the staging
+		// cleanup are reached only after a successful insert, so a failed one leaves both objects
+		// for the maintenance sweep to reclaim. The transaction rolls back, so the storage object
+		// recorded before it goes too.
 		entry, err := manager.RegisterNewArtifact(
 			context.Background(), workspace, stagingObjKey, "duplicate", nil, nil,
 		)
@@ -911,7 +1128,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		assert.True(
 			errors.As(err, &persistenceErr), "expected PersistenceError, got %T: %v", err, err,
 		)
-		assert.Equal(models.Artifact{}, entry)
+		assert.Equal(models.ArtifactWithHead{}, entry)
 	})
 
 	t.Run("succeeds despite a failed staging cleanup", func(t *testing.T) {
@@ -921,11 +1138,11 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		workspace := sampleWorkspace("test-workspace")
 		stagingObjKey := stagingKeyFor(workspace)
 		mimeType := "text/plain; charset=utf-8"
-		expected := models.Artifact{ID: ulid.Make().String(), Name: "kept"}
+		expected := sampleArtifact(workspace, "kept")
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -948,10 +1165,9 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 			Once()
 
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().
-			DefineNewArtifact(mock.Anything, mock.Anything).
-			Return(expected, nil).
-			Once()
+		expectStorageObjectRecorded(mockDatabase)
+		expectArtifactCreated(mockDatabase, expected)
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -974,7 +1190,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		workspace := sampleWorkspace("test-workspace")
 		stagingObjKey := stagingKeyFor(workspace)
 		mimeType := "text/plain; charset=utf-8"
-		expected := models.Artifact{ID: ulid.Make().String(), Name: "kept"}
+		expected := sampleArtifact(workspace, "kept")
 
 		// Registration acquires four times - stat, sniff, copy, then the best-effort delete.
 		// The first three succeed and the last fails, so acquisition breaks only once the
@@ -990,7 +1206,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -1010,10 +1226,9 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		// No DeleteObject expectation: without a client the delete is never attempted.
 
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().
-			DefineNewArtifact(mock.Anything, mock.Anything).
-			Return(expected, nil).
-			Once()
+		expectStorageObjectRecorded(mockDatabase)
+		expectArtifactCreated(mockDatabase, expected)
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -1028,6 +1243,256 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 		assert.Nil(err)
 		assert.Equal(expected, entry)
 	})
+
+	t.Run("refuses a staged object with no checksum before copying", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		stagingObjKey := stagingKeyFor(workspace)
+
+		// The checksum is the storage object's de-dup key, so content without one cannot be
+		// recorded. Every staging path has the object store compute one, so an object without
+		// it did not come through them (see DESIGN §6.1 step 2.2).
+		mocks.s3.EXPECT().
+			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
+			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Once()
+
+		// No GetObject, CopyObject or persistence expectation - none may run.
+		entry, err := manager.RegisterNewArtifact(
+			context.Background(), workspace, stagingObjKey, "unsummed", nil, nil,
+		)
+
+		assertBadInputError(assert, err)
+		assert.Equal(models.ArtifactWithHead{}, entry)
+	})
+
+	t.Run("uses the stored object and skips the copy", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		stagingObjKey := stagingKeyFor(workspace)
+		expected := sampleArtifact(workspace, "same-content")
+		existing := *sampleArtifact(workspace, "first-upload").HeadObject
+
+		// The checksum is looked up before the copy, and content cairn already holds is used as
+		// it is. No GetObject, sniff, CopyObject or DefineNewStorageObject is arranged, so any
+		// of them fails the case. The staging object is still deleted.
+		mocks.s3.EXPECT().
+			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
+			Return(
+				goutils.S3ObjectStat{Size: existing.Size, CheckSum: unitTestStagedChecksum}, nil,
+			).
+			Once()
+		mocks.s3.EXPECT().
+			DeleteObject(mock.Anything, unitTestBucket, stagingObjKey).
+			Return(nil).
+			Once()
+
+		mockDatabase := mockdb.NewDatabase(t)
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Times(2)
+		expectChecksumLookup(mockDatabase, &existing)
+		recorded := expectArtifactCreated(mockDatabase, expected)
+
+		entry, err := manager.RegisterNewArtifact(
+			context.Background(), workspace, stagingObjKey, "same-content", nil, nil,
+		)
+
+		assert.Nil(err)
+		assert.Equal(expected, entry)
+		assert.Equal(existing.ID, recorded.ObjectID)
+	})
+
+	t.Run("surfaces a lookup failure before copying", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		stagingObjKey := stagingKeyFor(workspace)
+		dbErr := fmt.Errorf("storage object table unavailable")
+
+		mocks.s3.EXPECT().
+			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
+			Once()
+
+		mockDatabase := mockdb.NewDatabase(t)
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+		mockDatabase.EXPECT().
+			GetStorageObjectByChecksum(mock.Anything, unitTestStagedChecksum).
+			Return(models.StorageObject{}, dbErr).
+			Once()
+
+		// Without the lookup there is no telling whether the content is already stored, so the
+		// call stops before the copy. No GetObject, CopyObject, insert or DeleteObject is
+		// arranged: nothing is copied or recorded, and the staging object stays for the sweep.
+		entry, err := manager.RegisterNewArtifact(
+			context.Background(), workspace, stagingObjKey, "unlooked", nil, nil,
+		)
+
+		assertManagerError(assert, err, dbErr)
+
+		var persistenceErr goutils.PersistenceError
+		assert.True(
+			errors.As(err, &persistenceErr), "expected PersistenceError, got %T: %v", err, err,
+		)
+		assert.Equal(models.ArtifactWithHead{}, entry)
+	})
+
+	t.Run("shares the object another upload recorded after the lookup", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		var copiedKey string
+		fixture := expectSuccessfulRegistration(t, mocks, &copiedKey)
+		expected := sampleArtifact(fixture.workspace, "same-content")
+		existing := *sampleArtifact(fixture.workspace, "first-upload").HeadObject
+
+		// Two uploads of the same new content can both miss the lookup and both copy. The
+		// checksum is unique, so the second insert is refused: the manager finds the storage
+		// object the other upload recorded and points the new artifact there. The lookup miss
+		// is arranged first, so it answers the first lookup.
+		expectContentNotStored(mocks, fixture.mockDatabase)
+		fixture.mockDatabase.EXPECT().
+			DefineNewStorageObject(mock.Anything, mock.Anything).
+			Return(
+				models.StorageObject{},
+				models.NewStorageObjectExistsError("checksum already recorded", nil, true),
+			).
+			Once()
+		fixture.mockDatabase.EXPECT().
+			GetStorageObjectByChecksum(mock.Anything, unitTestStagedChecksum).
+			Return(existing, nil).
+			Once()
+		recorded := expectArtifactCreated(fixture.mockDatabase, expected)
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(fixture.mockDatabase)).
+			Once()
+
+		entry, err := manager.RegisterNewArtifact(
+			context.Background(),
+			fixture.workspace,
+			fixture.stagingObjKey,
+			"same-content",
+			nil,
+			nil,
+		)
+
+		assert.Nil(err)
+		assert.Equal(expected, entry)
+		assert.Equal(existing.ID, recorded.ObjectID)
+
+		// The new copy has no storage object, so it is left for the reaper to reclaim (see
+		// DESIGN §8.2.1 item 2). Only the staging object is deleted.
+		mocks.s3.AssertNotCalled(t, "DeleteObject", mock.Anything, unitTestBucket, copiedKey)
+	})
+
+	t.Run("surfaces a storage object record failure", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		stagingObjKey := stagingKeyFor(workspace)
+		dbErr := fmt.Errorf("storage object table unavailable")
+
+		expectCopyWithoutCleanup(mocks, stagingObjKey)
+
+		mockDatabase := mockdb.NewDatabase(t)
+		mockDatabase.EXPECT().
+			DefineNewStorageObject(mock.Anything, mock.Anything).
+			Return(models.StorageObject{}, dbErr).
+			Once()
+		expectContentNotStored(mocks, mockDatabase)
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+
+		// No DefineNewArtifact or DeleteObject expectation: with no storage object there is
+		// nothing for the artifact to point at, and the staging object stays for the sweep.
+		entry, err := manager.RegisterNewArtifact(
+			context.Background(), workspace, stagingObjKey, "unrecorded", nil, nil,
+		)
+
+		assertManagerError(assert, err, dbErr)
+
+		var persistenceErr goutils.PersistenceError
+		assert.True(
+			errors.As(err, &persistenceErr), "expected PersistenceError, got %T: %v", err, err,
+		)
+		assert.Equal(models.ArtifactWithHead{}, entry)
+	})
+
+	t.Run("surfaces a read back failure", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		stagingObjKey := stagingKeyFor(workspace)
+		dbErr := fmt.Errorf("artifact row unreadable")
+
+		expectCopyWithoutCleanup(mocks, stagingObjKey)
+
+		mockDatabase := mockdb.NewDatabase(t)
+		expectStorageObjectRecorded(mockDatabase)
+		created := sampleArtifact(workspace, "unread")
+		mockDatabase.EXPECT().
+			DefineNewArtifact(mock.Anything, mock.Anything).
+			Return(created.Artifact, nil).
+			Once()
+		mockDatabase.EXPECT().
+			GetArtifactWithHead(mock.Anything, created.ID).
+			Return(models.ArtifactWithHead{}, dbErr).
+			Once()
+		expectContentNotStored(mocks, mockDatabase)
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+
+		// The read-back is inside the transaction, so its failure fails the whole call rather
+		// than returning a half-known entry. No DeleteObject expectation: the staging cleanup
+		// comes after the transaction.
+		entry, err := manager.RegisterNewArtifact(
+			context.Background(), workspace, stagingObjKey, "unread", nil, nil,
+		)
+
+		assertManagerError(assert, err, dbErr)
+		assert.Equal(models.ArtifactWithHead{}, entry)
+	})
+}
+
+// expectCopyWithoutCleanup arrange the object store side of a content write that fails inside
+// its transaction: stat, sniff and copy, with no staging delete after.
+func expectCopyWithoutCleanup(mocks unitTestManagerMocks, stagingObjKey string) {
+	mocks.s3.EXPECT().
+		GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
+		Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
+		Once()
+	mocks.s3.EXPECT().
+		GetObject(mock.Anything, unitTestBucket, stagingObjKey).
+		Return(goutils.S3ObjectStat{}, newFakeObjectReader([]byte("contents")), nil).
+		Once()
+	mocks.callbacks.EXPECT().
+		EstimateMIMEType(mock.Anything).
+		Return("text/plain; charset=utf-8").
+		Once()
+	mocks.s3.EXPECT().
+		CopyObject(
+			mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+			mock.Anything,
+		).
+		Return(nil).
+		Once()
 }
 
 // ======================================================================================
@@ -1037,7 +1502,7 @@ func TestManagerRegisterNewArtifact(t *testing.T) {
 // step it is about rather than restating the whole chain.
 type updateFixture struct {
 	workspace     models.Workspace
-	artifact      models.Artifact
+	artifact      models.ArtifactWithHead
 	stagingObjKey string
 	content       []byte
 	mimeType      string
@@ -1063,7 +1528,12 @@ func expectSuccessfulContentUpdate(
 
 	mocks.s3.EXPECT().
 		GetObjectStat(mock.Anything, unitTestBucket, fixture.stagingObjKey).
-		Return(goutils.S3ObjectStat{Size: int64(len(fixture.content))}, nil).
+		Return(
+			goutils.S3ObjectStat{
+				Size: int64(len(fixture.content)), CheckSum: unitTestStagedChecksum,
+			},
+			nil,
+		).
 		Once()
 
 	mocks.s3.EXPECT().
@@ -1102,52 +1572,26 @@ func expectSuccessfulContentUpdate(
 }
 
 // TestManagerUpdateArtifactContent validates the update path: it repeats every pre-copy guard
-// the register path applies, always writes to a new final key, and repoints the entry without
-// creating one.
+// and the checksum lookup the register path applies, always copies new content to a new final
+// key and records a storage object for it, and adds a new HEAD version to the artifact without
+// creating one. Content one of the artifact's versions already holds only moves HEAD to it.
 func TestManagerUpdateArtifactContent(t *testing.T) {
 	log.SetLevel(log.DebugLevel)
 
-	t.Run("repoints the entry at a new object", func(t *testing.T) {
+	t.Run("moves HEAD to a new version on a new object", func(t *testing.T) {
 		assert := assert.New(t)
 		manager, mocks := newUnitTestManager(t)
 
 		var copiedKey string
 		fixture := expectSuccessfulContentUpdate(t, mocks, &copiedKey)
 
-		expected := fixture.artifact
-		expected.ObjectKey = "read-back-object-key"
-		expected.MIMEType = fixture.mimeType
-		expected.Size = int64(len(fixture.content))
+		expected := withNewContent(fixture.artifact)
 
-		var (
-			gotID               string
-			gotKey              string
-			gotMIMEType         string
-			gotSize             int64
-			gotExpectedRevision *int64
-		)
-		fixture.mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
-			Run(func(
-				_ context.Context,
-				id string,
-				key string,
-				mimeType string,
-				size int64,
-				expectedRevision *int64,
-			) {
-				gotID, gotKey, gotMIMEType, gotSize = id, key, mimeType, size
-				gotExpectedRevision = expectedRevision
-			}).
-			Return(nil).
-			Once()
-		fixture.mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, fixture.artifact.ID).
-			Return(expected, nil).
-			Once()
+		stored, object := expectStorageObjectRecorded(fixture.mockDatabase)
+		moved := expectArtifactUpdated(fixture.mockDatabase, expected)
 
+		expectNoStoredVersion(mocks, fixture.mockDatabase, fixture.artifact.ID)
+		expectContentNotStored(mocks, fixture.mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(fixture.mockDatabase)).
@@ -1161,15 +1605,20 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		// The returned entry is the read-back, not the caller's stale copy.
 		assert.Equal(expected, entry)
 
-		// The entry is repointed at the object that was actually copied, described by what was
-		// measured and sniffed server-side - not by anything the caller asserted.
-		assert.Equal(fixture.artifact.ID, gotID)
-		assert.Equal(copiedKey, gotKey)
-		assert.Equal(fixture.mimeType, gotMIMEType)
-		assert.Equal(int64(len(fixture.content)), gotSize)
-		// A whole-content update is last-writer-wins, so the entry update carries no expected
+		// HEAD moves to a version on the storage object just recorded.
+		assert.Equal(fixture.artifact.ID, moved.artifactID)
+		assert.Equal(object.ID, moved.objectID)
+
+		// The storage object describes the object that was actually copied, measured and
+		// sniffed server-side - not anything the caller asserted.
+		assert.Equal(copiedKey, stored.ObjectKey)
+		assert.Equal(fixture.mimeType, stored.MIMEType)
+		assert.Equal(int64(len(fixture.content)), stored.Size)
+		assert.Equal(unitTestStagedChecksum, stored.Checksum)
+
+		// A whole-content update is last-writer-wins, so the HEAD move carries no expected
 		// revision (see DESIGN §7.5.2).
-		assert.Nil(gotExpectedRevision)
+		assert.Nil(moved.expectedRevision)
 	})
 
 	t.Run("always writes to a new final key", func(t *testing.T) {
@@ -1179,16 +1628,10 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		var copiedKey string
 		fixture := expectSuccessfulContentUpdate(t, mocks, &copiedKey)
 
-		fixture.mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
-			Return(nil).
-			Once()
-		fixture.mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, mock.Anything).
-			Return(fixture.artifact, nil).
-			Once()
+		expectStorageObjectRecorded(fixture.mockDatabase)
+		expectArtifactUpdated(fixture.mockDatabase, withNewContent(fixture.artifact))
+		expectNoStoredVersion(mocks, fixture.mockDatabase, fixture.artifact.ID)
+		expectContentNotStored(mocks, fixture.mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(fixture.mockDatabase)).
@@ -1199,15 +1642,13 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 		assert.Nil(err)
 
-		// Never over the object the entry already points at: an in-place overwrite would make
-		// the update non-atomic, and a same-key copy is its own hazard (see DESIGN §6.2, §6.3).
-		assert.NotEqual(fixture.artifact.ObjectKey, copiedKey)
+		// Never over the object the HEAD already points at: an in-place overwrite would make the
+		// update non-atomic, and a same-key copy is its own hazard (see DESIGN §6.2, §6.3).
+		assert.NotEqual(fixture.artifact.HeadObject.ObjectKey, copiedKey)
 		assert.NotEqual(fixture.stagingObjKey, copiedKey)
-		assert.True(
-			strings.HasPrefix(
-				copiedKey, fmt.Sprintf("%s/%s/", unitTestStorePrefix, fixture.workspace.ID),
-			),
-			"final key '%s' must be scoped to workspace %s", copiedKey, fixture.workspace.ID,
+		assert.Equal(
+			unitTestStorePrefix, path.Dir(copiedKey),
+			"final key '%s' must sit directly under the store prefix", copiedKey,
 		)
 	})
 
@@ -1218,16 +1659,10 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		var copiedKey string
 		fixture := expectSuccessfulContentUpdate(t, mocks, &copiedKey)
 
-		fixture.mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
-			Return(nil).
-			Once()
-		fixture.mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, mock.Anything).
-			Return(fixture.artifact, nil).
-			Once()
+		expectStorageObjectRecorded(fixture.mockDatabase)
+		expectArtifactUpdated(fixture.mockDatabase, withNewContent(fixture.artifact))
+		expectNoStoredVersion(mocks, fixture.mockDatabase, fixture.artifact.ID)
+		expectContentNotStored(mocks, fixture.mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(fixture.mockDatabase)).
@@ -1238,11 +1673,11 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 
 		assert.Nil(err)
-		// The only DeleteObject arranged by the fixture is the staging cleanup. The old final
-		// object is orphaned by design and left for the object-reaping GC; deleting it here
-		// would place a second reclaimer alongside the GC (see DESIGN §6.3, §8.2.1).
+		// The only DeleteObject arranged by the fixture is the staging cleanup. The old object
+		// stays: the previous version still points at it, and only the maintenance sweep ever
+		// deletes a final object (see DESIGN §6.3, §8.2.1).
 		mocks.s3.AssertNotCalled(
-			t, "DeleteObject", mock.Anything, unitTestBucket, fixture.artifact.ObjectKey,
+			t, "DeleteObject", mock.Anything, unitTestBucket, fixture.artifact.HeadObject.ObjectKey,
 		)
 	})
 
@@ -1258,7 +1693,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 32}, nil).
+			Return(goutils.S3ObjectStat{Size: 32, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -1283,21 +1718,11 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 			Return(nil).
 			Once()
 
-		var recordedMIMEType string
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
-			Run(func(_ context.Context, _ string, _ string, mimeType string, _ int64, _ *int64) {
-				recordedMIMEType = mimeType
-			}).
-			Return(nil).
-			Once()
-		mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, mock.Anything).
-			Return(entry, nil).
-			Once()
+		stored, _ := expectStorageObjectRecorded(mockDatabase)
+		expectArtifactUpdated(mockDatabase, withNewContent(entry))
+		expectNoStoredVersion(mocks, mockDatabase, entry.ID)
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -1308,47 +1733,38 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 
 		assert.Nil(err)
-		assert.Equal(newMIMEType, recordedMIMEType)
-		assert.NotEqual(entry.MIMEType, recordedMIMEType)
+		assert.Equal(newMIMEType, stored.MIMEType)
+		assert.NotEqual(entry.HeadObject.MIMEType, stored.MIMEType)
 	})
 
-	t.Run("updates a MISSING_OBJECT artifact without a state gate", func(t *testing.T) {
+	t.Run("updates an artifact whose HEAD lost its content", func(t *testing.T) {
 		assert := assert.New(t)
 		manager, mocks := newUnitTestManager(t)
 
 		var copiedKey string
 		fixture := expectSuccessfulContentUpdate(t, mocks, &copiedKey)
 
-		// Re-uploading the bytes is exactly how a quarantined artifact is brought back into
-		// service, so the manager must not refuse one (unlike GenerateGetURLForArtifact, which
-		// must). The transition itself is the persistence layer's to validate.
-		quarantined := fixture.artifact
-		quarantined.State = models.ArtifactStateMissingObject
+		// Uploading new content is exactly how an artifact whose HEAD lost its content is
+		// brought back into service, so the manager must not refuse one (unlike
+		// GenerateGetURLForArtifact, which must).
+		lost := withLostContent(fixture.artifact)
+		restored := withNewContent(lost)
 
-		restored := quarantined
-		restored.State = models.ArtifactStateRecorded
-
-		fixture.mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
-			Return(nil).
-			Once()
-		fixture.mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, quarantined.ID).
-			Return(restored, nil).
-			Once()
+		expectStorageObjectRecorded(fixture.mockDatabase)
+		expectArtifactUpdated(fixture.mockDatabase, restored)
+		expectNoStoredVersion(mocks, fixture.mockDatabase, lost.ID)
+		expectContentNotStored(mocks, fixture.mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(fixture.mockDatabase)).
 			Once()
 
 		entry, err := manager.UpdateArtifactContent(
-			context.Background(), quarantined, fixture.stagingObjKey, nil,
+			context.Background(), lost, fixture.stagingObjKey, nil,
 		)
 
 		assert.Nil(err)
-		assert.Equal(models.ArtifactStateRecorded, entry.State)
+		assert.Equal(models.HeadObjectStatePresent, entry.HeadObjectState())
 	})
 
 	t.Run("updates within an active session", func(t *testing.T) {
@@ -1360,15 +1776,12 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 
 		activeSession := mockdb.NewDatabase(t)
 		activeSession.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
-			Return(nil).
+			ListArtifactVersionsWithObject(mock.Anything, mock.Anything).
+			Return([]models.ArtifactVersionWithObject{}, nil).
 			Once()
-		activeSession.EXPECT().
-			GetArtifact(mock.Anything, fixture.artifact.ID).
-			Return(fixture.artifact, nil).
-			Once()
+		expectChecksumLookup(activeSession, nil)
+		expectStorageObjectRecorded(activeSession)
+		expectArtifactUpdated(activeSession, withNewContent(fixture.artifact))
 
 		// No UseDatabaseInTransaction expectation: with an active session the manager must
 		// reuse the caller's transaction rather than opening its own, so the update and its
@@ -1394,7 +1807,10 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: int64(len(content))}, nil).
+			Return(
+				goutils.S3ObjectStat{Size: int64(len(content)), CheckSum: unitTestStagedChecksum},
+				nil,
+			).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -1421,16 +1837,10 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 			Once()
 
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
-			Return(nil).
-			Once()
-		mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, mock.Anything).
-			Return(entry, nil).
-			Once()
+		expectStorageObjectRecorded(mockDatabase)
+		expectArtifactUpdated(mockDatabase, withNewContent(entry))
+		expectNoStoredVersion(mocks, mockDatabase, entry.ID)
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -1465,7 +1875,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 
 		assertBadInputError(assert, err)
-		assert.Equal(models.Artifact{}, updated)
+		assert.Equal(models.ArtifactWithHead{}, updated)
 	})
 
 	t.Run("rejects a key merely prefixed by the workspace ID", func(t *testing.T) {
@@ -1485,7 +1895,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 
 		assertBadInputError(assert, err)
-		assert.Equal(models.Artifact{}, updated)
+		assert.Equal(models.ArtifactWithHead{}, updated)
 	})
 
 	t.Run("rejects a staged object over the cap before copying", func(t *testing.T) {
@@ -1508,7 +1918,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 
 		assertBadInputError(assert, err)
-		assert.Equal(models.Artifact{}, updated)
+		assert.Equal(models.ArtifactWithHead{}, updated)
 	})
 
 	t.Run("accepts a staged object exactly at the cap", func(t *testing.T) {
@@ -1522,7 +1932,10 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: unitTestMaxObjectSize}, nil).
+			Return(
+				goutils.S3ObjectStat{Size: unitTestMaxObjectSize, CheckSum: unitTestStagedChecksum},
+				nil,
+			).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -1544,21 +1957,11 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 			Return(nil).
 			Once()
 
-		var recordedSize int64
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
-			Run(func(_ context.Context, _ string, _ string, _ string, size int64, _ *int64) {
-				recordedSize = size
-			}).
-			Return(nil).
-			Once()
-		mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, mock.Anything).
-			Return(entry, nil).
-			Once()
+		stored, _ := expectStorageObjectRecorded(mockDatabase)
+		expectArtifactUpdated(mockDatabase, withNewContent(entry))
+		expectNoStoredVersion(mocks, mockDatabase, entry.ID)
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -1570,7 +1973,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 
 		assert.Nil(err)
-		assert.Equal(unitTestMaxObjectSize, recordedSize)
+		assert.Equal(unitTestMaxObjectSize, stored.Size)
 	})
 
 	t.Run("surfaces an object store client acquisition failure", func(t *testing.T) {
@@ -1593,7 +1996,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 
 		assertManagerError(assert, err, acquireErr)
-		assert.Equal(models.Artifact{}, updated)
+		assert.Equal(models.ArtifactWithHead{}, updated)
 	})
 
 	t.Run("surfaces a stat failure", func(t *testing.T) {
@@ -1615,7 +2018,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 
 		assertManagerError(assert, err, storeErr)
-		assert.Equal(models.Artifact{}, updated)
+		assert.Equal(models.ArtifactWithHead{}, updated)
 	})
 
 	t.Run("surfaces a sniff read failure", func(t *testing.T) {
@@ -1629,8 +2032,10 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 16}, nil).
+			Return(goutils.S3ObjectStat{Size: 16, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
+		expectNoStoredVersion(mocks, mockdb.NewDatabase(t), entry.ID)
+		expectContentNotStored(mocks, mockdb.NewDatabase(t))
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
 			Return(goutils.S3ObjectStat{}, nil, storeErr).
@@ -1643,7 +2048,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 
 		assertManagerError(assert, err, storeErr)
-		assert.Equal(models.Artifact{}, updated)
+		assert.Equal(models.ArtifactWithHead{}, updated)
 	})
 
 	t.Run("surfaces a copy failure without touching the entry", func(t *testing.T) {
@@ -1658,8 +2063,10 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
+		expectNoStoredVersion(mocks, mockdb.NewDatabase(t), entry.ID)
+		expectContentNotStored(mocks, mockdb.NewDatabase(t))
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
 			Return(goutils.S3ObjectStat{}, newFakeObjectReader([]byte("contents")), nil).
@@ -1676,14 +2083,15 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 			Return(storeErr).
 			Once()
 
-		// No UpdateArtifactObject expectation: repointing after a failed copy would leave the
-		// entry aimed at nothing, which the ordering exists to prevent (see DESIGN §6.3).
+		// No DefineNewStorageObject or UpdateArtifactObject expectation: recording after a failed
+		// copy would leave a new version aimed at nothing, which the ordering exists to prevent
+		// (see DESIGN §6.3).
 		updated, err := manager.UpdateArtifactContent(
 			context.Background(), entry, stagingObjKey, nil,
 		)
 
 		assertManagerError(assert, err, storeErr)
-		assert.Equal(models.Artifact{}, updated)
+		assert.Equal(models.ArtifactWithHead{}, updated)
 	})
 
 	t.Run("surfaces an update failure and leaves the staging object", func(t *testing.T) {
@@ -1693,12 +2101,12 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		workspace := sampleWorkspace("test-workspace")
 		entry := sampleArtifact(workspace, "target")
 		stagingObjKey := stagingKeyFor(workspace)
-		dbErr := fmt.Errorf("artifact can't transition to 'RECORDED'")
+		dbErr := fmt.Errorf("artifact HEAD did not move")
 		mimeType := "text/plain; charset=utf-8"
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -1717,19 +2125,22 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 			Once()
 
 		mockDatabase := mockdb.NewDatabase(t)
+		expectStorageObjectRecorded(mockDatabase)
 		mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
+			UpdateArtifactObject(mock.Anything, entry.ID, mock.Anything, mock.Anything).
 			Return(dbErr).
 			Once()
+		expectNoStoredVersion(mocks, mockDatabase, entry.ID)
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
 			Once()
 
-		// No GetArtifact expectation: the read-back is reached only after a successful update.
-		// No DeleteObject expectation either, so both objects are left for the maintenance sweep.
+		// No GetArtifactWithHead expectation: the read-back is reached only after a successful
+		// update. No DeleteObject expectation either, so both objects are left for the
+		// maintenance sweep. The transaction rolls back, so the storage object recorded before
+		// it goes too.
 		updated, err := manager.UpdateArtifactContent(
 			context.Background(), entry, stagingObjKey, nil,
 		)
@@ -1740,7 +2151,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		assert.True(
 			errors.As(err, &persistenceErr), "expected PersistenceError, got %T: %v", err, err,
 		)
-		assert.Equal(models.Artifact{}, updated)
+		assert.Equal(models.ArtifactWithHead{}, updated)
 	})
 
 	t.Run("surfaces a read back failure", func(t *testing.T) {
@@ -1755,7 +2166,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -1774,16 +2185,17 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 			Once()
 
 		mockDatabase := mockdb.NewDatabase(t)
+		expectStorageObjectRecorded(mockDatabase)
 		mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
+			UpdateArtifactObject(mock.Anything, entry.ID, mock.Anything, mock.Anything).
 			Return(nil).
 			Once()
 		mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, entry.ID).
-			Return(models.Artifact{}, dbErr).
+			GetArtifactWithHead(mock.Anything, entry.ID).
+			Return(models.ArtifactWithHead{}, dbErr).
 			Once()
+		expectNoStoredVersion(mocks, mockDatabase, entry.ID)
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -1796,7 +2208,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		)
 
 		assertManagerError(assert, err, dbErr)
-		assert.Equal(models.Artifact{}, updated)
+		assert.Equal(models.ArtifactWithHead{}, updated)
 	})
 
 	t.Run("succeeds despite a failed staging cleanup", func(t *testing.T) {
@@ -1810,7 +2222,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -1833,16 +2245,11 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 			Once()
 
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
-			Return(nil).
-			Once()
-		mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, entry.ID).
-			Return(entry, nil).
-			Once()
+		expectStorageObjectRecorded(mockDatabase)
+		expected := withNewContent(entry)
+		expectArtifactUpdated(mockDatabase, expected)
+		expectNoStoredVersion(mocks, mockDatabase, entry.ID)
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -1852,10 +2259,10 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 			context.Background(), entry, stagingObjKey, nil,
 		)
 
-		// The entry already points at the new object by this point, so failing the call over
+		// HEAD already points at the new version by this point, so failing the call over
 		// leftover staging debris would be strictly worse than leaving it (see DESIGN §8.2.1).
 		assert.Nil(err)
-		assert.Equal(entry, updated)
+		assert.Equal(expected, updated)
 	})
 
 	t.Run("succeeds when the cleanup cannot acquire a client", func(t *testing.T) {
@@ -1881,7 +2288,7 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 
 		mocks.s3.EXPECT().
 			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
-			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
 			Once()
 		mocks.s3.EXPECT().
 			GetObject(mock.Anything, unitTestBucket, stagingObjKey).
@@ -1901,16 +2308,11 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		// No DeleteObject expectation: without a client the delete is never attempted.
 
 		mockDatabase := mockdb.NewDatabase(t)
-		mockDatabase.EXPECT().
-			UpdateArtifactObject(
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			).
-			Return(nil).
-			Once()
-		mockDatabase.EXPECT().
-			GetArtifact(mock.Anything, entry.ID).
-			Return(entry, nil).
-			Once()
+		expectStorageObjectRecorded(mockDatabase)
+		expected := withNewContent(entry)
+		expectArtifactUpdated(mockDatabase, expected)
+		expectNoStoredVersion(mocks, mockDatabase, entry.ID)
+		expectContentNotStored(mocks, mockDatabase)
 		mocks.persistence.EXPECT().
 			UseDatabaseInTransaction(mock.Anything, mock.Anything).
 			RunAndReturn(runTxForManager(mockDatabase)).
@@ -1923,6 +2325,377 @@ func TestManagerUpdateArtifactContent(t *testing.T) {
 		// Failing to acquire a client for the cleanup is the same class of failure as the
 		// delete itself failing, so it is logged and the updated entry is still returned.
 		assert.Nil(err)
-		assert.Equal(entry, updated)
+		assert.Equal(expected, updated)
+	})
+
+	t.Run("refuses a staged object with no checksum before copying", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		entry := sampleArtifact(workspace, "target")
+		stagingObjKey := stagingKeyFor(workspace)
+
+		mocks.s3.EXPECT().
+			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
+			Return(goutils.S3ObjectStat{Size: 8}, nil).
+			Once()
+
+		// No GetObject, CopyObject or persistence expectation - none may run, so the artifact
+		// keeps its current HEAD.
+		updated, err := manager.UpdateArtifactContent(
+			context.Background(), entry, stagingObjKey, nil,
+		)
+
+		assertBadInputError(assert, err)
+		assert.Equal(models.ArtifactWithHead{}, updated)
+	})
+
+	t.Run("uses the stored object and skips the copy", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		entry := sampleArtifact(workspace, "target")
+		stagingObjKey := stagingKeyFor(workspace)
+		existing := *sampleArtifact(workspace, "other-artifact").HeadObject
+
+		// The checksum is looked up before the copy, and content cairn already holds is used as
+		// it is. No GetObject, sniff, CopyObject or DefineNewStorageObject is arranged, so any
+		// of them fails the case. The staging object is still deleted.
+		mocks.s3.EXPECT().
+			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
+			Return(
+				goutils.S3ObjectStat{Size: existing.Size, CheckSum: unitTestStagedChecksum}, nil,
+			).
+			Once()
+		mocks.s3.EXPECT().
+			DeleteObject(mock.Anything, unitTestBucket, stagingObjKey).
+			Return(nil).
+			Once()
+
+		mockDatabase := mockdb.NewDatabase(t)
+		expectNoStoredVersion(mocks, mockDatabase, entry.ID)
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Times(2)
+		expectChecksumLookup(mockDatabase, &existing)
+		moved := expectArtifactUpdated(mockDatabase, withNewContent(entry))
+
+		_, err := manager.UpdateArtifactContent(context.Background(), entry, stagingObjKey, nil)
+
+		assert.Nil(err)
+		assert.Equal(existing.ID, moved.objectID)
+	})
+
+	t.Run("surfaces a lookup failure before copying", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		entry := sampleArtifact(workspace, "target")
+		stagingObjKey := stagingKeyFor(workspace)
+		dbErr := fmt.Errorf("storage object table unavailable")
+
+		mocks.s3.EXPECT().
+			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
+			Return(goutils.S3ObjectStat{Size: 8, CheckSum: unitTestStagedChecksum}, nil).
+			Once()
+
+		mockDatabase := mockdb.NewDatabase(t)
+		expectNoStoredVersion(mocks, mockDatabase, entry.ID)
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+		mockDatabase.EXPECT().
+			GetStorageObjectByChecksum(mock.Anything, unitTestStagedChecksum).
+			Return(models.StorageObject{}, dbErr).
+			Once()
+
+		// Without the lookup there is no telling whether the content is already stored, so the
+		// call stops before the copy. No GetObject, CopyObject, update or DeleteObject is
+		// arranged: nothing is copied or recorded, and the staging object stays for the sweep.
+		updated, err := manager.UpdateArtifactContent(
+			context.Background(), entry, stagingObjKey, nil,
+		)
+
+		assertManagerError(assert, err, dbErr)
+
+		var persistenceErr goutils.PersistenceError
+		assert.True(
+			errors.As(err, &persistenceErr), "expected PersistenceError, got %T: %v", err, err,
+		)
+		assert.Equal(models.ArtifactWithHead{}, updated)
+	})
+
+	t.Run("shares the object another upload recorded after the lookup", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		var copiedKey string
+		fixture := expectSuccessfulContentUpdate(t, mocks, &copiedKey)
+		existing := *sampleArtifact(fixture.workspace, "other-artifact").HeadObject
+
+		// Two uploads of the same new content can both miss the lookup and both copy. The
+		// second insert is refused, and the new version uses the object the other upload
+		// recorded. The lookup miss is arranged first, so it answers the first lookup.
+		expectNoStoredVersion(mocks, fixture.mockDatabase, fixture.artifact.ID)
+		expectContentNotStored(mocks, fixture.mockDatabase)
+		fixture.mockDatabase.EXPECT().
+			DefineNewStorageObject(mock.Anything, mock.Anything).
+			Return(
+				models.StorageObject{},
+				models.NewStorageObjectExistsError("checksum already recorded", nil, true),
+			).
+			Once()
+		fixture.mockDatabase.EXPECT().
+			GetStorageObjectByChecksum(mock.Anything, unitTestStagedChecksum).
+			Return(existing, nil).
+			Once()
+		moved := expectArtifactUpdated(fixture.mockDatabase, withNewContent(fixture.artifact))
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(fixture.mockDatabase)).
+			Once()
+
+		_, err := manager.UpdateArtifactContent(
+			context.Background(), fixture.artifact, fixture.stagingObjKey, nil,
+		)
+
+		assert.Nil(err)
+		// The new version uses the object already holding this content, even when another
+		// artifact recorded it.
+		assert.Equal(existing.ID, moved.objectID)
+
+		// The new copy has no storage object, so it is left for the reaper to reclaim (see
+		// DESIGN §8.2.1 item 2). Only the staging object is deleted.
+		mocks.s3.AssertNotCalled(t, "DeleteObject", mock.Anything, unitTestBucket, copiedKey)
+	})
+
+	t.Run("surfaces a storage object record failure", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		entry := sampleArtifact(workspace, "target")
+		stagingObjKey := stagingKeyFor(workspace)
+		dbErr := fmt.Errorf("storage object table unavailable")
+
+		expectCopyWithoutCleanup(mocks, stagingObjKey)
+
+		mockDatabase := mockdb.NewDatabase(t)
+		mockDatabase.EXPECT().
+			DefineNewStorageObject(mock.Anything, mock.Anything).
+			Return(models.StorageObject{}, dbErr).
+			Once()
+		expectNoStoredVersion(mocks, mockDatabase, entry.ID)
+		expectContentNotStored(mocks, mockDatabase)
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+
+		// No UpdateArtifactObject or DeleteObject expectation: with no storage object there is
+		// nothing for a new version to point at, and the staging object stays for the sweep.
+		updated, err := manager.UpdateArtifactContent(
+			context.Background(), entry, stagingObjKey, nil,
+		)
+
+		assertManagerError(assert, err, dbErr)
+
+		var persistenceErr goutils.PersistenceError
+		assert.True(
+			errors.As(err, &persistenceErr), "expected PersistenceError, got %T: %v", err, err,
+		)
+		assert.Equal(models.ArtifactWithHead{}, updated)
+	})
+
+	// ----------------------------------------------------------------------------------
+	// Content one of the artifact's versions already holds
+	//
+	// No GetObject, sniff, CopyObject, GetStorageObjectByChecksum, DefineNewStorageObject or
+	// UpdateArtifactObject is arranged in these cases, so any of them fails the case: HEAD moves
+	// to the matching version, and nothing else happens.
+
+	// helper: arrange the stat of the staged object, and optionally its delete afterwards
+	expectStagedStat := func(mocks unitTestManagerMocks, stagingObjKey string, deleted bool) {
+		mocks.s3.EXPECT().
+			GetObjectStat(mock.Anything, unitTestBucket, stagingObjKey).
+			Return(goutils.S3ObjectStat{Size: 128, CheckSum: unitTestStagedChecksum}, nil).
+			Once()
+		if deleted {
+			mocks.s3.EXPECT().
+				DeleteObject(mock.Anything, unitTestBucket, stagingObjKey).
+				Return(nil).
+				Once()
+		}
+	}
+
+	t.Run("moves HEAD to the older version holding the content", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		entry := sampleArtifact(workspace, "target")
+		older := sampleVersion(entry)
+		stagingObjKey := stagingKeyFor(workspace)
+		expected := withHeadAt(entry, older)
+
+		expectStagedStat(mocks, stagingObjKey, true)
+		mockDatabase := mockdb.NewDatabase(t)
+		expectStoredVersionLookup(
+			mocks, mockDatabase, entry.ID, []models.ArtifactVersionWithObject{older},
+		)
+		moved := expectHeadMovedToVersion(mockDatabase, expected, nil)
+
+		updated, err := manager.UpdateArtifactContent(
+			context.Background(), entry, stagingObjKey, nil,
+		)
+
+		assert.Nil(err)
+		assert.Equal(expected, updated)
+		assert.Equal(older.ID, moved.versionID)
+		// A whole-content update is last-writer-wins, so the move carries no expected revision.
+		assert.Nil(moved.expectedRevision)
+	})
+
+	// HEAD still moves, to itself, so the revision goes up as for any update.
+	t.Run("moves HEAD to itself when HEAD holds the content", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		entry := sampleArtifact(workspace, "target")
+		head := models.ArtifactVersionWithObject{ArtifactVersion: entry.Head, Object: entry.HeadObject}
+		stagingObjKey := stagingKeyFor(workspace)
+		expected := withHeadAt(entry, head)
+
+		expectStagedStat(mocks, stagingObjKey, true)
+		mockDatabase := mockdb.NewDatabase(t)
+		expectStoredVersionLookup(
+			mocks, mockDatabase, entry.ID, []models.ArtifactVersionWithObject{head},
+		)
+		moved := expectHeadMovedToVersion(mockDatabase, expected, nil)
+
+		updated, err := manager.UpdateArtifactContent(
+			context.Background(), entry, stagingObjKey, nil,
+		)
+
+		assert.Nil(err)
+		assert.Equal(entry.Head.ID, moved.versionID)
+		assert.Equal(entry.Revision+1, updated.Revision)
+	})
+
+	t.Run("prefers HEAD when several versions hold the content", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		entry := sampleArtifact(workspace, "target")
+		head := models.ArtifactVersionWithObject{ArtifactVersion: entry.Head, Object: entry.HeadObject}
+		stagingObjKey := stagingKeyFor(workspace)
+
+		expectStagedStat(mocks, stagingObjKey, true)
+		mockDatabase := mockdb.NewDatabase(t)
+		expectStoredVersionLookup(
+			mocks, mockDatabase, entry.ID,
+			[]models.ArtifactVersionWithObject{sampleVersion(entry), head, sampleVersion(entry)},
+		)
+		moved := expectHeadMovedToVersion(mockDatabase, withHeadAt(entry, head), nil)
+
+		_, err := manager.UpdateArtifactContent(context.Background(), entry, stagingObjKey, nil)
+
+		assert.Nil(err)
+		assert.Equal(entry.Head.ID, moved.versionID)
+	})
+
+	t.Run("takes the newest of several versions holding the content", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		entry := sampleArtifact(workspace, "target")
+		oldest, newest := sampleVersion(entry), sampleVersion(entry)
+		stagingObjKey := stagingKeyFor(workspace)
+
+		expectStagedStat(mocks, stagingObjKey, true)
+		mockDatabase := mockdb.NewDatabase(t)
+		expectStoredVersionLookup(
+			mocks, mockDatabase, entry.ID, []models.ArtifactVersionWithObject{oldest, newest},
+		)
+		moved := expectHeadMovedToVersion(mockDatabase, withHeadAt(entry, newest), nil)
+
+		_, err := manager.UpdateArtifactContent(context.Background(), entry, stagingObjKey, nil)
+
+		assert.Nil(err)
+		assert.Equal(newest.ID, moved.versionID)
+	})
+
+	t.Run("surfaces a version lookup failure before sniffing", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		entry := sampleArtifact(workspace, "target")
+		stagingObjKey := stagingKeyFor(workspace)
+		dbErr := fmt.Errorf("artifact version table unavailable")
+
+		// No DeleteObject: the staging object stays for the sweep.
+		expectStagedStat(mocks, stagingObjKey, false)
+		mockDatabase := mockdb.NewDatabase(t)
+		mocks.persistence.EXPECT().
+			UseDatabaseInTransaction(mock.Anything, mock.Anything).
+			RunAndReturn(runTxForManager(mockDatabase)).
+			Once()
+		mockDatabase.EXPECT().
+			ListArtifactVersionsWithObject(mock.Anything, mock.Anything).
+			Return(nil, dbErr).
+			Once()
+
+		updated, err := manager.UpdateArtifactContent(
+			context.Background(), entry, stagingObjKey, nil,
+		)
+
+		assertManagerError(assert, err, dbErr)
+		var persistenceErr goutils.PersistenceError
+		assert.True(
+			errors.As(err, &persistenceErr), "expected PersistenceError, got %T: %v", err, err,
+		)
+		assert.Equal(models.ArtifactWithHead{}, updated)
+	})
+
+	t.Run("surfaces a HEAD move failure and leaves the staging object", func(t *testing.T) {
+		assert := assert.New(t)
+		manager, mocks := newUnitTestManager(t)
+
+		workspace := sampleWorkspace("test-workspace")
+		entry := sampleArtifact(workspace, "target")
+		older := sampleVersion(entry)
+		stagingObjKey := stagingKeyFor(workspace)
+		conflict := models.NewArtifactRevisionConflictError(
+			"simulated revision conflict", nil, true,
+		)
+
+		// No DeleteObject: the staging object stays for the sweep.
+		expectStagedStat(mocks, stagingObjKey, false)
+		mockDatabase := mockdb.NewDatabase(t)
+		expectStoredVersionLookup(
+			mocks, mockDatabase, entry.ID, []models.ArtifactVersionWithObject{older},
+		)
+		expectHeadMovedToVersion(mockDatabase, entry, conflict)
+
+		updated, err := manager.UpdateArtifactContent(
+			context.Background(), entry, stagingObjKey, nil,
+		)
+
+		// The conflict stays findable, which is what the text edit retry loop keys on.
+		assertManagerError(assert, err, conflict)
+		var conflictErr models.ArtifactRevisionConflictError
+		assert.True(
+			errors.As(err, &conflictErr), "expected ArtifactRevisionConflictError, got %T", err,
+		)
+		assert.Equal(models.ArtifactWithHead{}, updated)
 	})
 }

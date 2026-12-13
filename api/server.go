@@ -230,6 +230,13 @@ func BuildHTTPServer(
 			},
 		),
 	)
+	_ = registerPathPrefix(
+		perArtifactRouter, "/max-versions", withMiddleware(
+			artifactAPI.RestAPIHandler, methodHandlers{
+				"put": artifactAPI.UpdateArtifactMaxVersions,
+			},
+		),
+	)
 
 	// Content transfer
 	_ = registerPathPrefix(
@@ -250,6 +257,44 @@ func BuildHTTPServer(
 		perArtifactRouter, "/update-from-volume", withMiddleware(
 			artifactAPI.RestAPIHandler, methodHandlers{
 				"post": artifactAPI.UpdateArtifactFromVolume,
+			},
+		),
+	)
+
+	// Versions. A version is addressed under its artifact, which the handler checks it belongs
+	// to.
+	versionsRouter := registerPathPrefix(
+		perArtifactRouter, "/versions", withMiddleware(
+			artifactAPI.RestAPIHandler, methodHandlers{
+				"get": artifactAPI.ListArtifactVersions,
+			},
+		),
+	)
+	_ = registerPathPrefix(
+		versionsRouter, "/{versionID}", withMiddleware(
+			artifactAPI.RestAPIHandler, methodHandlers{
+				"get": artifactAPI.GetArtifactVersion,
+			},
+		),
+	)
+	_ = registerPathPrefix(
+		perArtifactRouter, "/current-version", withMiddleware(
+			artifactAPI.RestAPIHandler, methodHandlers{
+				"put": artifactAPI.MoveArtifactHead,
+			},
+		),
+	)
+
+	// --------------------------------------------------------------------------------
+	// Storage objects
+	//
+	// Read only. A storage object belongs to no workspace (see DESIGN §2.3), so it hangs off
+	// `/v1` directly.
+
+	_ = registerPathPrefix(
+		v1Router, "/objects", withMiddleware(
+			artifactAPI.RestAPIHandler, methodHandlers{
+				"get": artifactAPI.ListStorageObjects,
 			},
 		),
 	)

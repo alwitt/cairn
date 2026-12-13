@@ -2,6 +2,8 @@
 package models
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"reflect"
 	"regexp"
 
@@ -23,12 +25,6 @@ func RegisterWithValidator(v *validator.Validate) error {
 	}
 
 	if err := goutils.RegisterENUMInValidator(
-		v, "artifact_state", goutils.ValidateStringENUM[ArtifactStateENUM](),
-	); err != nil {
-		return err
-	}
-
-	if err := goutils.RegisterENUMInValidator(
 		v, "system_event_type", goutils.ValidateStringENUM[SystemEventTypeENUM](),
 	); err != nil {
 		return err
@@ -40,8 +36,20 @@ func RegisterWithValidator(v *validator.Validate) error {
 		return err
 	}
 
+	if err := goutils.RegisterENUMInValidator(
+		v, "head_object_state", goutils.ValidateStringENUM[HeadObjectStateENUM](),
+	); err != nil {
+		return err
+	}
+
 	if err := v.RegisterValidation(
 		"valid_name", validateNameType,
+	); err != nil {
+		return err
+	}
+
+	if err := v.RegisterValidation(
+		"sha256_b64", validateSHA256B64,
 	); err != nil {
 		return err
 	}
@@ -56,4 +64,17 @@ func validateNameType(fl validator.FieldLevel) bool {
 		return false
 	}
 	return validNameREGEX.MatchString(fl.Field().String())
+}
+
+// validateSHA256B64 passes a string holding a SHA-256 digest in standard base64: it must decode
+// to exactly 32 bytes. This is the encoding the object store checks as `x-amz-checksum-sha256`.
+func validateSHA256B64(fl validator.FieldLevel) bool {
+	if fl.Field().Kind() != reflect.String {
+		return false
+	}
+	digest, err := base64.StdEncoding.DecodeString(fl.Field().String())
+	if err != nil {
+		return false
+	}
+	return len(digest) == sha256.Size
 }

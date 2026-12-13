@@ -10,7 +10,6 @@ import (
 	"github.com/alwitt/cairn/models"
 	"github.com/alwitt/goutils"
 	"github.com/apex/log"
-	"github.com/google/uuid"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -84,28 +83,30 @@ func expectObjectDelete(mocks unitTestMocks, keys ...string) {
 		Once()
 }
 
-// expectArtifactListing arrange the artifact dump the storage reconciliation opens with.
-func expectArtifactListing(
-	mocks unitTestMocks, workspaceID *string, entries []models.Artifact,
+// expectStorageObjectListing arrange the storage object read the storage reconciliation opens
+// with, matching the key prefix exactly.
+func expectStorageObjectListing(
+	mocks unitTestMocks, prefix string, entries []models.StorageObject,
 ) {
 	mocks.database.EXPECT().
-		ListArtifacts(mock.Anything, db.ArtifactQueryFilter{WorkspaceID: workspaceID}).
+		ListStorageObjects(mock.Anything, db.StorageObjectQueryFilter{ObjectKeyPrefix: &prefix}).
 		Return(entries, nil).
 		Once()
 }
 
-// sampleArtifact build an artifact entry of the shape persistence returns, settled the given
-// duration ago.
-func sampleArtifact(
-	objectKey string, state models.ArtifactStateENUM, settledFor time.Duration,
-) models.Artifact {
-	return models.Artifact{
-		ID:          ulid.Make().String(),
-		WorkspaceID: uuid.NewString(),
-		Name:        "artifact-" + objectKey,
-		ObjectKey:   objectKey,
-		State:       state,
-		UpdatedAt:   unitTestSweepTime.Add(-settledFor),
+// sampleStorageObject build a storage object entry of the shape persistence returns, written the
+// given duration ago. An entry never changes after it is written, so both timestamps are the
+// same.
+func sampleStorageObject(objectKey string, writtenAgo time.Duration) models.StorageObject {
+	writtenAt := unitTestSweepTime.Add(-writtenAgo)
+	return models.StorageObject{
+		ID:        ulid.Make().String(),
+		ObjectKey: objectKey,
+		Size:      128,
+		MIMEType:  "text/plain",
+		Checksum:  ulid.Make().String(),
+		CreatedAt: writtenAt,
+		UpdatedAt: writtenAt,
 	}
 }
 
@@ -135,7 +136,7 @@ func TestDeleteOrphanedStagingObjects(t *testing.T) {
 		)
 		expectObjectDelete(mocks, "staging/ws/old")
 
-		report, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
 		assert.Equal(2, report.Examined)
 		assert.Equal(1, report.Deleted)
@@ -156,7 +157,7 @@ func TestDeleteOrphanedStagingObjects(t *testing.T) {
 		expectObjectPage(mocks, "staging/", firstPage, aged("staging/ws/old", agedOut))
 		expectObjectDelete(mocks, "staging/ws/old")
 
-		_, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime, nil)
+		_, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
 	})
 
@@ -170,26 +171,12 @@ func TestDeleteOrphanedStagingObjects(t *testing.T) {
 
 		expectObjectPage(mocks, "staging/", firstPage)
 
-		report, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
 		assert.Equal(0, report.Examined)
 	})
 
-	// Case 4: a workspace scope narrows the prefix to that workspace's namespace, which is what
-	// lets an operator reclaim one workspace promptly without sweeping the bucket.
-	t.Run("narrows the prefix to a scoped workspace", func(t *testing.T) {
-		assert := assert.New(t)
-
-		manager, mocks := newUnitTestManager(t)
-		workspaceID := uuid.NewString()
-
-		expectObjectPage(mocks, fmt.Sprintf("staging/%s/", workspaceID), firstPage)
-
-		_, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime, &workspaceID)
-		assert.Nil(err)
-	})
-
-	// Case 5: a full page means there may be more, so the sweep resumes from its last key. A
+	// Case 4: a full page means there may be more, so the sweep resumes from its last key. A
 	// sweep that stopped at one page would silently leave everything past the first 1000 keys
 	// to accumulate forever.
 	//
@@ -210,14 +197,14 @@ func TestDeleteOrphanedStagingObjects(t *testing.T) {
 		expectObjectPage(mocks, "staging/", firstPage, fullPage...)
 		expectObjectPage(mocks, "staging/", &lastKey, aged("staging/ws/tail", stillFresh))
 
-		report, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
 		assert.Equal(unitTestListPageSize+1, report.Examined)
 		assert.Equal(0, report.Deleted)
 		assert.Equal(unitTestListPageSize+1, report.Retained)
 	})
 
-	// Case 6: a failed listing aborts rather than reporting an empty sweep. The listing is now
+	// Case 5: a failed listing aborts rather than reporting an empty sweep. The listing is now
 	// the sole source of both what exists and how old it is, so losing it leaves the sweep with
 	// nothing to reason about at all.
 	t.Run("aborts when the listing fails", func(t *testing.T) {
@@ -231,13 +218,13 @@ func TestDeleteOrphanedStagingObjects(t *testing.T) {
 			Return(nil, listFailure).
 			Once()
 
-		report, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime)
 		assert.NotNil(err)
 		assert.ErrorIs(err, listFailure)
 		assert.Equal(0, report.Examined)
 	})
 
-	// Case 7: a per-key reclamation failure is surfaced without stopping the batch. The keys
+	// Case 6: a per-key reclamation failure is surfaced without stopping the batch. The keys
 	// that did go are gone whatever happened to the rest, and the next sweep re-derives the one
 	// that stayed.
 	t.Run("surfaces a per-key reclamation failure", func(t *testing.T) {
@@ -256,7 +243,7 @@ func TestDeleteOrphanedStagingObjects(t *testing.T) {
 			Return(map[string]error{"staging/ws/b": deleteFailure}, nil).
 			Once()
 
-		report, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.DeleteOrphanedStagingObjects(utCtx, unitTestSweepTime)
 		assert.NotNil(err)
 		assert.ErrorIs(err, deleteFailure)
 		assert.Equal(1, report.Deleted)
@@ -264,164 +251,366 @@ func TestDeleteOrphanedStagingObjects(t *testing.T) {
 	})
 }
 
+// pastUnreferencedWindow an age past the harness unreferenced object window of four hours.
+const pastUnreferencedWindow = 5 * time.Hour
+
+// insideUnreferencedWindow an age inside the harness unreferenced object window, but past the
+// one-hour orphan window - so a sweep judging by the wrong window would remove it.
+const insideUnreferencedWindow = 2 * time.Hour
+
+// expectUnreferencedListing arrange the read the unreferenced object sweep opens with: the
+// entries under the store prefix that no version uses.
+func expectUnreferencedListing(mocks unitTestMocks, entries []models.StorageObject) {
+	prefix := "store/"
+	mocks.database.EXPECT().
+		ListStorageObjects(
+			mock.Anything, db.StorageObjectQueryFilter{ObjectKeyPrefix: &prefix, UnusedOnly: true},
+		).
+		Return(entries, nil).
+		Once()
+}
+
+// expectStorageObjectDelete arrange the routine delete of one storage object entry, returning
+// the given outcome.
+func expectStorageObjectDelete(mocks unitTestMocks, objectID string, err error) {
+	mocks.database.EXPECT().
+		DeleteStorageObject(mock.Anything, objectID).
+		Return(err).
+		Once()
+}
+
+/*
+TestDeleteUnreferencedStorageObjects validates the sweep of DESIGN §8.2.1 item 4 - the removal of
+storage objects no artifact version uses, once they have aged out.
+
+The entry goes before the bytes. Once the entry is gone no version can point at the object, so
+its bytes belong to no one; the other order could leave a version pointing at deleted bytes.
+*/
+func TestDeleteUnreferencedStorageObjects(t *testing.T) {
+	log.SetLevel(log.DebugLevel)
+	utCtx := context.Background()
+
+	// Case 1: an aged entry is removed, entry then bytes. The store is never listed -
+	// `ListObjects` is not arranged - since the entries already name the keys to delete.
+	t.Run("removes an aged entry, then its bytes", func(t *testing.T) {
+		assert := assert.New(t)
+
+		manager, mocks := newUnitTestManager(t)
+		entry := sampleStorageObject("store/unused", pastUnreferencedWindow)
+
+		var order []string
+		expectTransactions(mocks)
+		expectUnreferencedListing(mocks, []models.StorageObject{entry})
+		mocks.database.EXPECT().
+			DeleteStorageObject(mock.Anything, entry.ID).
+			RunAndReturn(func(context.Context, string) error {
+				order = append(order, "entry")
+				return nil
+			}).
+			Once()
+		mocks.objects.EXPECT().
+			DeleteObjects(mock.Anything, unitTestBucket, []string{entry.ObjectKey}).
+			RunAndReturn(func(context.Context, string, []string) (map[string]error, error) {
+				order = append(order, "bytes")
+				return map[string]error{}, nil
+			}).
+			Once()
+
+		report, err := manager.DeleteUnreferencedStorageObjects(utCtx, unitTestSweepTime)
+		assert.Nil(err)
+		assert.Equal([]string{"entry", "bytes"}, order)
+		assert.Equal(1, report.Examined)
+		assert.Equal(1, report.Deleted)
+		assert.Equal(0, report.Retained)
+	})
+
+	// Case 2: the sweep judges by its own window. The entry is past the orphan window but inside
+	// the unreferenced one, so it stays. No delete is arranged, so one would fail the case.
+	t.Run("keeps an entry inside its own window", func(t *testing.T) {
+		assert := assert.New(t)
+
+		manager, mocks := newUnitTestManager(t)
+		entry := sampleStorageObject("store/recent", insideUnreferencedWindow)
+
+		expectTransactions(mocks)
+		expectUnreferencedListing(mocks, []models.StorageObject{entry})
+
+		report, err := manager.DeleteUnreferencedStorageObjects(utCtx, unitTestSweepTime)
+		assert.Nil(err)
+		assert.Equal(1, report.Examined)
+		assert.Equal(0, report.Deleted)
+		assert.Equal(1, report.Retained)
+	})
+
+	// Case 3: a new version started using the object after the sweep read it, so the routine
+	// delete refuses. That is the delete doing its job, not a failure: the entry and its bytes
+	// stay, and no error is returned. `DeleteObjects` is not arranged.
+	t.Run("keeps an entry a new version started using", func(t *testing.T) {
+		assert := assert.New(t)
+
+		manager, mocks := newUnitTestManager(t)
+		entry := sampleStorageObject("store/reused", pastUnreferencedWindow)
+
+		expectTransactions(mocks)
+		expectUnreferencedListing(mocks, []models.StorageObject{entry})
+		expectStorageObjectDelete(
+			mocks, entry.ID, models.NewStorageObjectInUseError("in use", nil, true),
+		)
+
+		report, err := manager.DeleteUnreferencedStorageObjects(utCtx, unitTestSweepTime)
+		assert.Nil(err)
+		assert.Equal(0, report.Deleted)
+		assert.Equal(1, report.Retained)
+	})
+
+	// Case 4: a failed entry delete keeps that object's bytes, and does not hold back the next
+	// entry. The database failure is surfaced, so the operator can halt on it.
+	t.Run("keeps the bytes of an entry it failed to delete", func(t *testing.T) {
+		assert := assert.New(t)
+
+		manager, mocks := newUnitTestManager(t)
+		doomed := sampleStorageObject("store/unused-a", pastUnreferencedWindow)
+		healthy := sampleStorageObject("store/unused-b", pastUnreferencedWindow)
+
+		expectTransactions(mocks)
+		expectUnreferencedListing(mocks, []models.StorageObject{doomed, healthy})
+		expectStorageObjectDelete(
+			mocks, doomed.ID, goutils.NewSQLError("database is locked", nil, true),
+		)
+		expectStorageObjectDelete(mocks, healthy.ID, nil)
+		expectObjectDelete(mocks, healthy.ObjectKey)
+
+		report, err := manager.DeleteUnreferencedStorageObjects(utCtx, unitTestSweepTime)
+		assert.NotNil(err)
+		var sqlErr goutils.SQLError
+		assert.ErrorAs(err, &sqlErr)
+		assert.Equal(2, report.Examined)
+		assert.Equal(1, report.Deleted)
+		assert.Equal(1, report.Retained)
+	})
+
+	// Case 5: a failed bytes delete is surfaced, but the entry is already gone, so it still
+	// counts as deleted. The bytes are left with no entry, for the reconciliation to reclaim.
+	t.Run("surfaces a failed bytes delete", func(t *testing.T) {
+		assert := assert.New(t)
+
+		manager, mocks := newUnitTestManager(t)
+		entry := sampleStorageObject("store/unused", pastUnreferencedWindow)
+		deleteFailure := fmt.Errorf("access denied")
+
+		expectTransactions(mocks)
+		expectUnreferencedListing(mocks, []models.StorageObject{entry})
+		expectStorageObjectDelete(mocks, entry.ID, nil)
+		mocks.objects.EXPECT().
+			DeleteObjects(mock.Anything, unitTestBucket, []string{entry.ObjectKey}).
+			Return(map[string]error{entry.ObjectKey: deleteFailure}, nil).
+			Once()
+
+		report, err := manager.DeleteUnreferencedStorageObjects(utCtx, unitTestSweepTime)
+		assert.NotNil(err)
+		assert.ErrorIs(err, deleteFailure)
+		assert.Equal(1, report.Deleted)
+		assert.Equal(0, report.Retained)
+	})
+
+	// Case 6: a failed read stops the sweep before anything is deleted.
+	t.Run("aborts when the entry read fails", func(t *testing.T) {
+		assert := assert.New(t)
+
+		manager, mocks := newUnitTestManager(t)
+		dbFailure := fmt.Errorf("database is unreachable")
+
+		expectTransactions(mocks)
+		mocks.database.EXPECT().
+			ListStorageObjects(mock.Anything, mock.Anything).
+			Return(nil, dbFailure).
+			Once()
+
+		report, err := manager.DeleteUnreferencedStorageObjects(utCtx, unitTestSweepTime)
+		assert.NotNil(err)
+		assert.ErrorIs(err, dbFailure)
+		assert.Equal(0, report.Examined)
+	})
+
+	// Case 7: each entry delete is its own transaction, so one failing can't roll back
+	// another's.
+	t.Run("deletes each entry in its own transaction", func(t *testing.T) {
+		assert := assert.New(t)
+
+		manager, mocks := newUnitTestManager(t)
+		first := sampleStorageObject("store/unused-a", pastUnreferencedWindow)
+		second := sampleStorageObject("store/unused-b", pastUnreferencedWindow)
+
+		transactions := expectTransactions(mocks)
+		expectUnreferencedListing(mocks, []models.StorageObject{first, second})
+		expectStorageObjectDelete(mocks, first.ID, nil)
+		expectStorageObjectDelete(mocks, second.ID, nil)
+		expectObjectDelete(mocks, first.ObjectKey, second.ObjectKey)
+
+		_, err := manager.DeleteUnreferencedStorageObjects(utCtx, unitTestSweepTime)
+		assert.Nil(err)
+
+		// One for the read, plus one per entry.
+		assert.Equal(3, *transactions)
+	})
+
+	// Case 8: the bytes are deleted in batches no larger than a listing page, so one bulk
+	// delete never names more keys than the store takes in one call.
+	t.Run("deletes the bytes in batches", func(t *testing.T) {
+		assert := assert.New(t)
+
+		manager, mocks := newUnitTestManager(t)
+
+		entries := make([]models.StorageObject, unitTestListPageSize+1)
+		keys := make([]string, len(entries))
+		for i := range entries {
+			entries[i] = sampleStorageObject(
+				fmt.Sprintf("store/%04d", i), pastUnreferencedWindow,
+			)
+			keys[i] = entries[i].ObjectKey
+		}
+
+		expectTransactions(mocks)
+		expectUnreferencedListing(mocks, entries)
+		mocks.database.EXPECT().
+			DeleteStorageObject(mock.Anything, mock.Anything).
+			Return(nil).
+			Times(len(entries))
+		expectObjectDelete(mocks, keys[:unitTestListPageSize]...)
+		expectObjectDelete(mocks, keys[unitTestListPageSize:]...)
+
+		report, err := manager.DeleteUnreferencedStorageObjects(utCtx, unitTestSweepTime)
+		assert.Nil(err)
+		assert.Equal(len(entries), report.Deleted)
+	})
+}
+
 /*
 TestReconcileStorageObjects validates the two-directional storage reconciliation of DESIGN
-§8.2.1 items 2 and 3 - the only place in the system an artifact's backing object is ever
-deleted, and the only place a lost one is ever reported.
+§8.2.1 items 2 and 3 - the only place a final object with no entry is deleted, and the only place
+a lost one is ever reported.
 
-One artifact dump answers both questions, and the state an entry is in decides which of the two
-it participates in.
+One read of the `storage_objects` entries under the store prefix answers both questions: which
+listed objects no entry claims, and which entries the listing never showed.
 */
 func TestReconcileStorageObjects(t *testing.T) {
 	log.SetLevel(log.DebugLevel)
 	utCtx := context.Background()
 
-	// Case 1: an object no entry references, past the grace window, is reclaimed. This is the
-	// normal aftermath of a purge - the row went first and left the object behind (see DESIGN
-	// §4.1).
-	t.Run("reclaims an unreferenced aged object", func(t *testing.T) {
+	// Case 1: an object no entry claims, past the grace window, is reclaimed. It is left by a
+	// register or update whose copy succeeded but whose transaction did not, by a copy of content
+	// another upload recorded first, or by an edit that lost the compare-and-swap (see DESIGN
+	// §8.2.1 item 2).
+	t.Run("reclaims an unclaimed aged object", func(t *testing.T) {
 		assert := assert.New(t)
 
 		manager, mocks := newUnitTestManager(t)
 
 		expectTransactions(mocks)
-		expectArtifactListing(mocks, nil, []models.Artifact{})
-		expectObjectPage(mocks, "store/", firstPage, aged("store/ws/purged", agedOut))
-		expectObjectDelete(mocks, "store/ws/purged")
+		expectStorageObjectListing(mocks, "store/", []models.StorageObject{})
+		expectObjectPage(mocks, "store/", firstPage, aged("store/orphan", agedOut))
+		expectObjectDelete(mocks, "store/orphan")
 
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
 		assert.Equal(1, report.Examined)
 		assert.Equal(1, report.Deleted)
-		assert.Empty(report.FlaggedMissing)
+		assert.Empty(report.MissingObjects)
 	})
 
-	// Case 2: an unreferenced object inside the grace window is left alone, and `DeleteObjects`
-	// is not arranged so reclaiming it fails the case.
+	// Case 2: an unclaimed object inside the grace window is left alone, and `DeleteObjects` is
+	// not arranged so reclaiming it fails the case.
 	//
 	// This is the window's entire purpose. A registration copies its object and only then
-	// inserts the row, so an upload mid-flight looks exactly like a purged orphan; the window
-	// is the only thing telling them apart.
-	t.Run("retains an unreferenced object inside the window", func(t *testing.T) {
+	// inserts the entry, so an upload mid-flight looks exactly like an orphan; the window is the
+	// only thing telling them apart.
+	t.Run("retains an unclaimed object inside the window", func(t *testing.T) {
 		assert := assert.New(t)
 
 		manager, mocks := newUnitTestManager(t)
 
 		expectTransactions(mocks)
-		expectArtifactListing(mocks, nil, []models.Artifact{})
-		expectObjectPage(mocks, "store/", firstPage, aged("store/ws/inflight", stillFresh))
+		expectStorageObjectListing(mocks, "store/", []models.StorageObject{})
+		expectObjectPage(mocks, "store/", firstPage, aged("store/inflight", stillFresh))
 
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
 		assert.Equal(1, report.Retained)
 		assert.Equal(0, report.Deleted)
 	})
 
-	// Case 3: a live entry's object is kept no matter how old it is. The object here is well
-	// past the grace window, so age alone would condemn it - being referenced is what saves it,
-	// and that has to be the test the sweep applies first.
-	t.Run("keeps a referenced object however aged", func(t *testing.T) {
+	// Case 3: a claimed object is kept no matter how old it is. The object here is well past the
+	// grace window, so age alone would condemn it - being claimed is what saves it, and that has
+	// to be the test the sweep applies first.
+	//
+	// An entry claims its key whether or not a version uses it: an entry left after its versions
+	// were pruned, or its artifact deleted, still holds its object (see DESIGN §8.2.1).
+	t.Run("keeps a claimed object however aged", func(t *testing.T) {
 		assert := assert.New(t)
 
 		manager, mocks := newUnitTestManager(t)
-		entry := sampleArtifact("store/ws/live", models.ArtifactStateRecorded, agedOut)
+		entry := sampleStorageObject("store/live", agedOut)
 
 		expectTransactions(mocks)
-		expectArtifactListing(mocks, nil, []models.Artifact{entry})
+		expectStorageObjectListing(mocks, "store/", []models.StorageObject{entry})
 		expectObjectPage(mocks, "store/", firstPage, aged(entry.ObjectKey, agedOut))
 
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
 		assert.Equal(1, report.Examined)
 		assert.Equal(0, report.Deleted)
-		assert.Empty(report.FlaggedMissing)
+		assert.Empty(report.MissingObjects)
 	})
 
-	// Case 4: a quarantined entry still claims its object key, so an object that reappears
-	// under it is that artifact's data being recovered, not garbage. Testing whether an object
-	// is claimed has to span every state, not just the live one.
-	t.Run("keeps an object claimed by a quarantined entry", func(t *testing.T) {
+	// Case 4: the other direction. An entry the store had no object for has lost its bytes, and
+	// the entry is removed with `DeleteMissingStorageObject`. The versions that used it keep a
+	// NULL object as the record of the loss; that is the persistence layer's job, and its own
+	// tests cover it (see DESIGN §2.2.1).
+	t.Run("removes an entry with no object", func(t *testing.T) {
 		assert := assert.New(t)
 
 		manager, mocks := newUnitTestManager(t)
-		entry := sampleArtifact("store/ws/recovered", models.ArtifactStateMissingObject, agedOut)
+		entry := sampleStorageObject("store/lost", agedOut)
 
 		expectTransactions(mocks)
-		expectArtifactListing(mocks, nil, []models.Artifact{entry})
-		expectObjectPage(mocks, "store/", firstPage, aged(entry.ObjectKey, agedOut))
-
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
-		assert.Nil(err)
-		assert.Equal(0, report.Deleted)
-	})
-
-	// Case 5: the other direction. A live entry the store had no object for has lost its data,
-	// and the entry is quarantined as evidence rather than deleted (see DESIGN §2.2.1).
-	t.Run("quarantines a live entry with no object", func(t *testing.T) {
-		assert := assert.New(t)
-
-		manager, mocks := newUnitTestManager(t)
-		entry := sampleArtifact("store/ws/lost", models.ArtifactStateRecorded, agedOut)
-
-		expectTransactions(mocks)
-		expectArtifactListing(mocks, nil, []models.Artifact{entry})
+		expectStorageObjectListing(mocks, "store/", []models.StorageObject{entry})
 		expectObjectPage(mocks, "store/", firstPage)
 
 		mocks.database.EXPECT().
-			MarkArtifactMissingObject(mock.Anything, entry.ID).
-			Return(nil).
+			DeleteMissingStorageObject(mock.Anything, entry.ID).
+			Return(true, nil).
 			Once()
 
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
-		assert.Equal([]string{entry.ID}, report.FlaggedMissing)
+		assert.Equal([]string{entry.ID}, report.MissingObjects)
 	})
 
-	// Case 6: an already-quarantined entry is not quarantined again.
-	// `MarkArtifactMissingObject` is not arranged, so a second flag fails the case.
-	//
-	// Nothing downstream would stop it: the self-transition is permitted. But persistence
-	// records an audit event on every flag, so re-flagging would republish the same data-loss
-	// incident on every sweep for as long as the entry exists.
-	t.Run("does not requarantine an already-flagged entry", func(t *testing.T) {
+	// Case 5: an entry written moments ago is left alone, and `DeleteMissingStorageObject` is not
+	// arranged so removing it fails the case. The removal is an incident report rather than a
+	// retryable correction, so only a settled entry makes a claim worth publishing - an entry
+	// still in flux may simply have its object landing right now.
+	t.Run("does not remove an unsettled entry", func(t *testing.T) {
 		assert := assert.New(t)
 
 		manager, mocks := newUnitTestManager(t)
-		entry := sampleArtifact("store/ws/known-lost", models.ArtifactStateMissingObject, agedOut)
+		entry := sampleStorageObject("store/just-written", stillFresh)
 
 		expectTransactions(mocks)
-		expectArtifactListing(mocks, nil, []models.Artifact{entry})
+		expectStorageObjectListing(mocks, "store/", []models.StorageObject{entry})
 		expectObjectPage(mocks, "store/", firstPage)
 
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
-		assert.Empty(report.FlaggedMissing)
+		assert.Empty(report.MissingObjects)
 	})
 
-	// Case 7: an entry written moments ago is left alone. Quarantine is an incident report
-	// rather than a retryable correction, so only a settled entry makes a claim worth
-	// publishing - an entry still in flux may simply have its object landing right now.
-	t.Run("does not quarantine an unsettled entry", func(t *testing.T) {
-		assert := assert.New(t)
-
-		manager, mocks := newUnitTestManager(t)
-		entry := sampleArtifact("store/ws/just-written", models.ArtifactStateRecorded, stillFresh)
-
-		expectTransactions(mocks)
-		expectArtifactListing(mocks, nil, []models.Artifact{entry})
-		expectObjectPage(mocks, "store/", firstPage)
-
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
-		assert.Nil(err)
-		assert.Empty(report.FlaggedMissing)
-	})
-
-	// Case 8: the entries are read BEFORE the store is listed, and the ordering is load-bearing.
+	// Case 6: the entries are read BEFORE the store is listed, and the ordering is load-bearing.
 	// An entry is only inserted after its object copy completes, so an entry read first is
 	// guaranteed to have had its object and the later listing will find it. Listing first
 	// inverts that - a registration completing between the two reads leaves an entry pointing
-	// at an object the listing never returned, and the sweep would raise a data-loss alarm
-	// against a perfectly healthy artifact.
+	// at an object the listing never returned, and the sweep would remove the entry of a
+	// perfectly healthy object as missing.
 	t.Run("reads entries before listing the store", func(t *testing.T) {
 		assert := assert.New(t)
 
@@ -431,11 +620,11 @@ func TestReconcileStorageObjects(t *testing.T) {
 
 		expectTransactions(mocks)
 		mocks.database.EXPECT().
-			ListArtifacts(mock.Anything, mock.Anything).
+			ListStorageObjects(mock.Anything, mock.Anything).
 			RunAndReturn(
-				func(context.Context, db.ArtifactQueryFilter) ([]models.Artifact, error) {
+				func(context.Context, db.StorageObjectQueryFilter) ([]models.StorageObject, error) {
 					order = append(order, "entries")
-					return []models.Artifact{}, nil
+					return []models.StorageObject{}, nil
 				},
 			).
 			Once()
@@ -451,15 +640,15 @@ func TestReconcileStorageObjects(t *testing.T) {
 			).
 			Once()
 
-		_, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
+		_, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
 		assert.Equal([]string{"entries", "objects"}, order)
 	})
 
-	// Case 9: a failed entry dump aborts before the store is touched. `ListObjects` is not
+	// Case 7: a failed entry read aborts before the store is touched. `ListObjects` is not
 	// arranged, so listing fails the case - without the entries there is no way to tell an
-	// orphan from live data, and every object would look unreferenced.
-	t.Run("aborts before listing when the entry dump fails", func(t *testing.T) {
+	// orphan from live data, and every object would look unclaimed.
+	t.Run("aborts before listing when the entry read fails", func(t *testing.T) {
 		assert := assert.New(t)
 
 		manager, mocks := newUnitTestManager(t)
@@ -467,117 +656,136 @@ func TestReconcileStorageObjects(t *testing.T) {
 
 		expectTransactions(mocks)
 		mocks.database.EXPECT().
-			ListArtifacts(mock.Anything, mock.Anything).
+			ListStorageObjects(mock.Anything, mock.Anything).
 			Return(nil, dbFailure).
 			Once()
 
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
 		assert.NotNil(err)
 		assert.ErrorIs(err, dbFailure)
 		assert.Equal(0, report.Examined)
 	})
 
-	// Case 10: one entry failing to quarantine does not withhold the others, and the report
-	// still names the one that landed.
-	t.Run("keeps quarantining after one entry fails", func(t *testing.T) {
+	// Case 8: one entry failing to be removed does not hold back the others, and the report
+	// still names the one that was removed.
+	t.Run("keeps removing after one entry fails", func(t *testing.T) {
 		assert := assert.New(t)
 
 		manager, mocks := newUnitTestManager(t)
-		doomed := sampleArtifact("store/ws/lost-a", models.ArtifactStateRecorded, agedOut)
-		healthy := sampleArtifact("store/ws/lost-b", models.ArtifactStateRecorded, agedOut)
+		doomed := sampleStorageObject("store/lost-a", agedOut)
+		healthy := sampleStorageObject("store/lost-b", agedOut)
 		writeFailure := fmt.Errorf("row is locked")
 
 		expectTransactions(mocks)
-		expectArtifactListing(mocks, nil, []models.Artifact{doomed, healthy})
+		expectStorageObjectListing(mocks, "store/", []models.StorageObject{doomed, healthy})
 		expectObjectPage(mocks, "store/", firstPage)
 
 		mocks.database.EXPECT().
-			MarkArtifactMissingObject(mock.Anything, doomed.ID).
-			Return(writeFailure).
+			DeleteMissingStorageObject(mock.Anything, doomed.ID).
+			Return(false, writeFailure).
 			Once()
 		mocks.database.EXPECT().
-			MarkArtifactMissingObject(mock.Anything, healthy.ID).
-			Return(nil).
+			DeleteMissingStorageObject(mock.Anything, healthy.ID).
+			Return(true, nil).
 			Once()
 
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
 		assert.NotNil(err)
 		assert.ErrorIs(err, writeFailure)
-		assert.Equal([]string{healthy.ID}, report.FlaggedMissing)
+		assert.Equal([]string{healthy.ID}, report.MissingObjects)
 	})
 
-	// Case 11: an entry purged between the dump and the flag is an ordinary outcome of
-	// reconciling against a live system, not a failure. An operator deleting an artifact
-	// mid-sweep must not make an unattended sweep raise an alarm.
-	t.Run("tolerates an entry purged mid-sweep", func(t *testing.T) {
+	// Case 9: both directions in one pass, each landing in its own bucket, off a single entry
+	// read. This is what makes the two a single call rather than two scans of the same store.
+	t.Run("reclaims and removes in one pass", func(t *testing.T) {
 		assert := assert.New(t)
 
 		manager, mocks := newUnitTestManager(t)
-		entry := sampleArtifact("store/ws/purged-midway", models.ArtifactStateRecorded, agedOut)
-
-		expectTransactions(mocks)
-		expectArtifactListing(mocks, nil, []models.Artifact{entry})
-		expectObjectPage(mocks, "store/", firstPage)
-
-		mocks.database.EXPECT().
-			MarkArtifactMissingObject(mock.Anything, entry.ID).
-			Return(goutils.NewNotFoundError("artifact does not exist", nil, true)).
-			Once()
-
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
-		assert.Nil(err)
-		assert.Empty(report.FlaggedMissing)
-	})
-
-	// Case 12: both directions in one pass, each landing in its own bucket, off a single
-	// artifact dump. This is what makes the two a single call rather than two scans of the same
-	// store.
-	t.Run("reclaims and quarantines in one pass", func(t *testing.T) {
-		assert := assert.New(t)
-
-		manager, mocks := newUnitTestManager(t)
-		live := sampleArtifact("store/ws/live", models.ArtifactStateRecorded, agedOut)
-		lost := sampleArtifact("store/ws/lost", models.ArtifactStateRecorded, agedOut)
+		live := sampleStorageObject("store/live", agedOut)
+		lost := sampleStorageObject("store/lost", agedOut)
 
 		transactions := expectTransactions(mocks)
-		expectArtifactListing(mocks, nil, []models.Artifact{live, lost})
+		expectStorageObjectListing(mocks, "store/", []models.StorageObject{live, lost})
 		expectObjectPage(
 			mocks, "store/", firstPage,
 			aged(live.ObjectKey, agedOut),
-			aged("store/ws/orphan", agedOut),
+			aged("store/orphan", agedOut),
 		)
-		expectObjectDelete(mocks, "store/ws/orphan")
+		expectObjectDelete(mocks, "store/orphan")
 
 		mocks.database.EXPECT().
-			MarkArtifactMissingObject(mock.Anything, lost.ID).
-			Return(nil).
+			DeleteMissingStorageObject(mock.Anything, lost.ID).
+			Return(true, nil).
 			Once()
 
-		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, nil)
+		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
 		assert.Equal(2, report.Examined)
 		assert.Equal(1, report.Deleted)
-		assert.Equal([]string{lost.ID}, report.FlaggedMissing)
+		assert.Equal([]string{lost.ID}, report.MissingObjects)
 
-		// One transaction for the dump plus one per quarantine - a failed flag can't roll back
+		// One transaction for the read plus one per removal - a failed removal can't roll back
 		// another entry's.
 		assert.Equal(2, *transactions)
 	})
 
-	// Case 13: a workspace scope narrows both halves together - the entries queried and the
-	// prefix listed. Narrowing only one would compare a workspace's objects against every
-	// workspace's entries, or the reverse, and reap live data.
-	t.Run("narrows both the entries and the prefix when scoped", func(t *testing.T) {
+	// Case 10: an entry is matched against every page of the listing, not just the first. A full
+	// page means there may be more, so the sweep resumes from its last key; the entry's object
+	// is on the second page. Each page starts after the last key of the one before, so a key is
+	// listed once, and it is crossed off when it is seen.
+	//
+	// Everything on the first page is fresh and unclaimed, so nothing is reclaimed.
+	// `DeleteMissingStorageObject` is not arranged, so an entry left unmatched fails the case.
+	t.Run("matches entries across pages", func(t *testing.T) {
 		assert := assert.New(t)
 
 		manager, mocks := newUnitTestManager(t)
-		workspaceID := uuid.NewString()
+		entry := sampleStorageObject("store/tail", agedOut)
+
+		fullPage := make([]listedObject, unitTestListPageSize)
+		for i := range fullPage {
+			fullPage[i] = aged(fmt.Sprintf("store/%04d", i), stillFresh)
+		}
+		lastKey := fullPage[len(fullPage)-1].key
 
 		expectTransactions(mocks)
-		expectArtifactListing(mocks, &workspaceID, []models.Artifact{})
-		expectObjectPage(mocks, fmt.Sprintf("store/%s/", workspaceID), firstPage)
+		expectStorageObjectListing(mocks, "store/", []models.StorageObject{entry})
+		expectObjectPage(mocks, "store/", firstPage, fullPage...)
+		expectObjectPage(mocks, "store/", &lastKey, aged(entry.ObjectKey, agedOut))
 
-		_, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime, &workspaceID)
+		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
 		assert.Nil(err)
+		assert.Equal(unitTestListPageSize+1, report.Examined)
+		assert.Equal(0, report.Deleted)
+		assert.Equal(unitTestListPageSize, report.Retained)
+		assert.Empty(report.MissingObjects)
+	})
+
+	// Case 11: an entry can already be gone when its removal runs. Another maintenance run at the
+	// same time deleted it on purpose, or removed it as missing first. Nothing is removed then,
+	// so the entry is not reported, and content cleaned up on purpose is not taken for lost.
+	t.Run("does not report an entry another run already removed", func(t *testing.T) {
+		assert := assert.New(t)
+
+		manager, mocks := newUnitTestManager(t)
+		gone := sampleStorageObject("store/gone", agedOut)
+		lost := sampleStorageObject("store/lost", agedOut)
+
+		expectTransactions(mocks)
+		expectStorageObjectListing(mocks, "store/", []models.StorageObject{gone, lost})
+		expectObjectPage(mocks, "store/", firstPage)
+
+		mocks.database.EXPECT().
+			DeleteMissingStorageObject(mock.Anything, gone.ID).
+			Return(false, nil).
+			Once()
+		mocks.database.EXPECT().
+			DeleteMissingStorageObject(mock.Anything, lost.ID).
+			Return(true, nil).
+			Once()
+
+		report, err := manager.ReconcileStorageObjects(utCtx, unitTestSweepTime)
+		assert.Nil(err)
+		assert.Equal([]string{lost.ID}, report.MissingObjects)
 	})
 }

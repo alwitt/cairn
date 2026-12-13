@@ -3,8 +3,14 @@ package api //revive:disable-line:var-naming
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
+	"time"
 
+	"github.com/alwitt/cairn/db"
+	"github.com/alwitt/cairn/models"
 	"github.com/alwitt/goutils"
 	"github.com/apex/log"
 	"github.com/gorilla/mux"
@@ -63,6 +69,7 @@ func mapErrorToStatus(err error) int {
 	var badInput goutils.BadInputError
 	var notFound goutils.NotFoundError
 	var consistency goutils.ConsistencyError
+	var revisionConflict models.ArtifactRevisionConflictError
 
 	switch {
 	case errors.As(err, &validation):
@@ -76,8 +83,12 @@ func mapErrorToStatus(err error) int {
 		return http.StatusNotFound
 	// A precondition the caller can act on: the workspace still has a volume (see DESIGN §4.3),
 	// the volume is still mounted, the volume metadata can no longer be edited (§4.2), or the
-	// artifact has no servable object to mint a GET URL for (§7.1).
+	// artifact or version has no servable object to mint a GET URL for or move HEAD to (§7.1).
 	case errors.As(err, &consistency):
+		return http.StatusConflict
+	// The artifact moved past the revision the caller expected (§7.5.2). The caller reads it
+	// again and decides whether to retry.
+	case errors.As(err, &revisionConflict):
 		return http.StatusConflict
 	default:
 		return http.StatusInternalServerError
@@ -99,4 +110,121 @@ func logAPIHandlerError(logTags log.Fields, err error, msg string) {
 	} else {
 		logEntry.Errorf("[REST API Failure] %s", msg)
 	}
+}
+
+/*
+parsePagination parse the `offset` and `limit` query parameters of a listing. Their bounds are
+checked by the persistence layer, which reports an invalid value as a validation failure.
+
+	@param query url.Values - the request's query parameters
+	@returns the pagination filter, with each field nil when not given. On failure, the message
+	    to report and the parse error.
+*/
+func parsePagination(query url.Values) (db.CommonListEntryQueryFilter, string, error) {
+	var page db.CommonListEntryQueryFilter
+	if raw := query.Get("offset"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			return db.CommonListEntryQueryFilter{}, "Query parameter 'offset' must be an integer", err
+		}
+		page.Offset = &parsed
+	}
+	if raw := query.Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			return db.CommonListEntryQueryFilter{}, "Query parameter 'limit' must be an integer", err
+		}
+		page.Limit = &parsed
+	}
+	return page, "", nil
+}
+
+/*
+parseObjectStateFilter parse the `state` query parameter of a listing: whether an entry has its
+storage object. It takes one value at most. The value is validated by the persistence layer,
+which reports an unknown state as a validation failure.
+
+	@param query url.Values - the request's query parameters
+	@param fallback models.HeadObjectStateENUM - the state to use when none is given
+	@returns the state to filter on. On failure, the message to report and the error.
+*/
+func parseObjectStateFilter(
+	query url.Values, fallback models.HeadObjectStateENUM,
+) (models.HeadObjectStateENUM, string, error) {
+	switch states := query["state"]; len(states) {
+	case 0:
+		return fallback, "", nil
+	case 1:
+		return models.HeadObjectStateENUM(states[0]), "", nil
+	default:
+		return "",
+			"Query parameter 'state' takes one value: PRESENT, MISSING or ANY",
+			goutils.NewBadInputError(fmt.Sprintf("%d state filters given", len(states)), nil, true)
+	}
+}
+
+/*
+parseBoolFlag parse a query parameter that is an on or off flag.
+
+A bare `?name` reads as true. An explicit value is parsed, so `?name=false` behaves as though
+the flag were absent.
+
+	@param query url.Values - the request's query parameters
+	@param name string - the flag's query parameter name
+	@returns whether the flag is on. On failure, the message to report and the parse error.
+*/
+func parseBoolFlag(query url.Values, name string) (bool, string, error) {
+	values, present := query[name]
+	if !present {
+		return false, "", nil
+	}
+	if len(values) == 0 || values[0] == "" {
+		return true, "", nil
+	}
+	parsed, err := strconv.ParseBool(values[0])
+	if err != nil {
+		return false, fmt.Sprintf("Query parameter '%s' must be a boolean", name), err
+	}
+	return parsed, "", nil
+}
+
+/*
+parseGetURLRequest parse the `presign` and `ttl` query parameters of a fetch that can also mint
+a presigned GET URL.
+
+`presign` is a flag (see `parseBoolFlag`).
+
+The configured maximum TTL is both the ceiling and the default: a caller may ask for a shorter
+lived link than the deployment allows - a reasonable thing to want for one that is about to be
+shared - but never a longer one.
+
+	@param query url.Values - the request's query parameters
+	@param maxTTL time.Duration - the longest a GET URL may stay valid
+	@returns whether a GET URL was asked for, and its TTL. On failure, the message to report and
+	    the error.
+*/
+func parseGetURLRequest(
+	query url.Values, maxTTL time.Duration,
+) (bool, time.Duration, string, error) {
+	withGetURL, msg, err := parseBoolFlag(query, "presign")
+	if err != nil {
+		return false, 0, msg, err
+	}
+
+	ttl := maxTTL
+	if raw := query.Get("ttl"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			return false, 0, "Query parameter 'ttl' must be an integer number of seconds", err
+		}
+		if parsed <= 0 {
+			msg := "Query parameter 'ttl' must be a positive number of seconds"
+			return false, 0, msg, goutils.NewValidationError(msg, nil, true)
+		}
+		if requested := time.Second * time.Duration(parsed); requested < ttl {
+			ttl = requested
+		}
+	}
+
+	return withGetURL, ttl, "", nil
 }

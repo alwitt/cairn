@@ -282,8 +282,11 @@ func TestNewRunner(t *testing.T) {
 		assert := assert.New(t)
 
 		for name, corrupt := range map[string]func(*models.MaintenanceConfig){
-			"sweep interval":        func(c *models.MaintenanceConfig) { c.MaintenanceSweepIntSec = 0 },
-			"object grace window":   func(c *models.MaintenanceConfig) { c.OrphanedObjectAgeOutSec = 0 },
+			"sweep interval":      func(c *models.MaintenanceConfig) { c.MaintenanceSweepIntSec = 0 },
+			"object grace window": func(c *models.MaintenanceConfig) { c.OrphanedObjectAgeOutSec = 0 },
+			"unreferenced object window": func(c *models.MaintenanceConfig) {
+				c.UnreferencedStorageObjectAgeOutSec = 0
+			},
 			"task retention window": func(c *models.MaintenanceConfig) { c.TerminalTaskAgeOutSec = 0 },
 		} {
 			broken := unitTestMaintenanceConfig()
@@ -886,8 +889,11 @@ func TestNewTrigger(t *testing.T) {
 		assert := assert.New(t)
 
 		for name, corrupt := range map[string]func(*models.MaintenanceConfig){
-			"sweep interval":        func(c *models.MaintenanceConfig) { c.MaintenanceSweepIntSec = 0 },
-			"object grace window":   func(c *models.MaintenanceConfig) { c.OrphanedObjectAgeOutSec = 0 },
+			"sweep interval":      func(c *models.MaintenanceConfig) { c.MaintenanceSweepIntSec = 0 },
+			"object grace window": func(c *models.MaintenanceConfig) { c.OrphanedObjectAgeOutSec = 0 },
+			"unreferenced object window": func(c *models.MaintenanceConfig) {
+				c.UnreferencedStorageObjectAgeOutSec = 0
+			},
 			"task retention window": func(c *models.MaintenanceConfig) { c.TerminalTaskAgeOutSec = 0 },
 		} {
 			broken := unitTestMaintenanceConfig()

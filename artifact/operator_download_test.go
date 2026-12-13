@@ -2,12 +2,14 @@ package artifact_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alwitt/cairn/models"
+	"github.com/alwitt/goutils"
 	"github.com/apex/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -36,7 +38,7 @@ func TestOperatorDownloadArtifact(t *testing.T) {
 			Return(getURL, nil).
 			Once()
 		captured := expectSidecarRun(t, mocks, sidecarOutput(map[string]any{
-			"ok": true, "downloaded_path": target, "size": entry.Size,
+			"ok": true, "downloaded_path": target, "size": entry.HeadObject.Size,
 		}), 0)
 
 		assert.Nil(operator.DownloadArtifact(utCtx, workspace, entry, target))
@@ -75,8 +77,7 @@ func TestOperatorDownloadArtifact(t *testing.T) {
 		mocks.manager.AssertNotCalled(t, "GenerateGetURLForArtifact")
 	})
 
-	// Case 3: a failure to mint. The manager refuses a MISSING_OBJECT artifact here, so this
-	// is also how "the backing object is gone" surfaces - and no sidecar should be launched.
+	// Case 3: a failure to mint, and no sidecar is launched.
 	t.Run("surfaces a failure to mint the GET URL", func(t *testing.T) {
 		assert := assert.New(t)
 
@@ -97,7 +98,39 @@ func TestOperatorDownloadArtifact(t *testing.T) {
 		assertOperatorError(assert, err, mintErr)
 	})
 
-	// Case 4: the sidecar's own message is what the caller needs. "the destination directory
+	// Case 4: an artifact whose HEAD lost its content. The operator does not check this itself:
+	// the manager refuses to mint a URL for it, and that refusal is how "the content is gone"
+	// surfaces. No sidecar is arranged, so launching one would fail this case.
+	t.Run("surfaces the refusal of an artifact whose HEAD lost its content", func(t *testing.T) {
+		assert := assert.New(t)
+
+		operator, mocks := newUnitTestOperator(t)
+		workspace := sampleWorkspace("unit-test-workspace")
+		entry := withLostContent(sampleArtifact(workspace, "unit-test-artifact"))
+		lostErr := models.NewArtifactMangerError(
+			"artifact HEAD lost its content",
+			goutils.NewConsistencyError("HEAD version has no storage object", nil, true),
+			true,
+		)
+
+		mocks.manager.EXPECT().
+			GenerateGetURLForArtifact(mock.Anything, entry, mock.Anything).
+			Return("", lostErr).
+			Once()
+
+		err := operator.DownloadArtifact(
+			utCtx, workspace, entry, models.WorkspaceMountPath+"/out.txt",
+		)
+
+		assertOperatorError(assert, err, lostErr)
+		// The kind survives the operator's wrapping, so the API can answer with a conflict.
+		var consistencyErr goutils.ConsistencyError
+		assert.True(
+			errors.As(err, &consistencyErr), "expected ConsistencyError, got %T: %v", err, err,
+		)
+	})
+
+	// Case 5: the sidecar's own message is what the caller needs. "the destination directory
 	// does not exist" tells them what to do; "exit status 1" does not.
 	t.Run("surfaces the sidecar's reported failure", func(t *testing.T) {
 		assert := assert.New(t)
@@ -125,7 +158,7 @@ func TestOperatorDownloadArtifact(t *testing.T) {
 		assert.Contains(err.Error(), reason)
 	})
 
-	// Case 5: the fallback. A sidecar that failed without explaining itself must still fail
+	// Case 6: the fallback. A sidecar that failed without explaining itself must still fail
 	// the operation rather than passing for success.
 	t.Run("fails a non-zero exit code carrying no reason", func(t *testing.T) {
 		assert := assert.New(t)
@@ -149,7 +182,7 @@ func TestOperatorDownloadArtifact(t *testing.T) {
 		assert.Contains(err.Error(), "3", "the exit code is all there is to report")
 	})
 
-	// Case 6: `ok: true` with a non-zero exit code is a self-contradicting sidecar. Trusting
+	// Case 7: `ok: true` with a non-zero exit code is a self-contradicting sidecar. Trusting
 	// the payload alone would report a failed transfer as a success.
 	t.Run("fails when the payload and the exit code disagree", func(t *testing.T) {
 		assert := assert.New(t)
@@ -171,7 +204,7 @@ func TestOperatorDownloadArtifact(t *testing.T) {
 		assert.NotNil(err)
 	})
 
-	// Case 7: the GET URL's TTL only has to outlive the transfer it was minted for.
+	// Case 8: the GET URL's TTL only has to outlive the transfer it was minted for.
 	t.Run("mints a URL that outlives the sidecar timeout", func(t *testing.T) {
 		assert := assert.New(t)
 
@@ -183,7 +216,7 @@ func TestOperatorDownloadArtifact(t *testing.T) {
 		mocks.manager.EXPECT().
 			GenerateGetURLForArtifact(mock.Anything, entry, mock.Anything).
 			RunAndReturn(func(
-				_ context.Context, _ models.Artifact, ttl time.Duration,
+				_ context.Context, _ models.ArtifactWithHead, ttl time.Duration,
 			) (string, error) {
 				mintedTTL = ttl
 				return "https://store.unit-test/get", nil
