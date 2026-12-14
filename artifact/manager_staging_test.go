@@ -46,6 +46,8 @@ const (
 	unitTestMaxObjectSize int64 = 4096
 	// unitTestMaxTextSize the text size cap the harness manager is configured with
 	unitTestMaxTextSize int64 = 1024
+	// unitTestMaxImageSize the image size cap the harness manager is configured with
+	unitTestMaxImageSize int64 = 2048
 	// unitTestTextMaxAttempts the text read / edit attempt limit the harness manager is
 	// configured with
 	unitTestTextMaxAttempts = 3
@@ -268,6 +270,7 @@ func unitTestStoreConfig() models.ArtifactStorageConfig {
 		DownloadGetURLMaxTTLSecs: unitTestGetURLMaxTTLSec,
 		MaxObjectSizeBytes:       unitTestMaxObjectSize,
 		MaxTextSizeBytes:         unitTestMaxTextSize,
+		MaxImageSizeBytes:        unitTestMaxImageSize,
 		TextMaxAttempts:          unitTestTextMaxAttempts,
 		Prefix: models.ArtifactKeyConfig{
 			StagingPrefix: unitTestStagingPrefix,

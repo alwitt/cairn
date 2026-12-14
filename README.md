@@ -338,7 +338,9 @@ artifact:
     getUrlMaxTTLSecs: 900     # ceiling on a download link; callers may ask for less
     maxObjectSize: 1073741824 # 1 GiB. Single PUT — multipart upload is out of scope.
     maxTextSize: 1048576      # 1 MiB. Bounds every text tool; at most maxObjectSize.
-    textMaxAttempts: 3        # how often a text edit or read starts over when the artifact changes under it
+    maxImageSize: 3145728     # 3 MiB. Largest image read_image_artifact returns, whole; at most maxObjectSize.
+                              # Base64 makes it 4/3 larger in the result: keep that under your model platform's per-image limit.
+    textMaxAttempts: 3        # how often a text edit, or a text or image read, starts over when the artifact changes under it
     prefix:
       # base: <optional leading segment for every key>
       staging: staging        # in-flight uploads
@@ -518,6 +520,7 @@ relative to the configured `pathPrefix`.
 | `read_text_artifact` | Read lines of a plain text artifact straight into the result, with the revision they belong to |
 | `create_text_artifact` | Store text sent in the call as a **new** plain text artifact. The name must be free |
 | `edit_text_artifact` | Change part of a plain text artifact by exact-text replacement, guarded by its revision |
+| `read_image_artifact` | Return a PNG, JPEG, GIF, or WebP artifact whole, as an image the agent can see |
 
 ### How it differs from the REST API
 
@@ -534,6 +537,8 @@ relative to the configured `pathPrefix`.
 - **Plain text can skip the volume.** The three text tools carry the content in the call itself:
   no sidecar runs, and the volume need not be READY. An edit names the exact text to replace, never
   a line number, and fails rather than overwrite a concurrent writer's change.
+- **So can an image.** `read_image_artifact` returns an image in the call itself, as an MCP `image`
+  content part. Only whole, and only up to `maxImageSize`; download anything larger.
 
 ## Worked example
 

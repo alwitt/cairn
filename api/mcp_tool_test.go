@@ -32,6 +32,7 @@ var mcpToolNames = []string{
 	"read_text_artifact",
 	"create_text_artifact",
 	"edit_text_artifact",
+	"read_image_artifact",
 }
 
 // mcpToolMocks the mocked collaborators an MCP handler under test drives. Every one fails the
@@ -1494,5 +1495,117 @@ func TestMCPEditTextArtifactTool(t *testing.T) {
 			"edits":          []map[string]interface{}{{"old_text": "a", "new_text": "b"}},
 		})
 		assert.True(result.IsError)
+	})
+}
+
+// TestMCPReadImageArtifactTool validates the read_image_artifact tool.
+func TestMCPReadImageArtifactTool(t *testing.T) {
+	// Case 1: the artifact is resolved and read, and the result is a caption followed by the
+	// image itself. There is no structured result, so a client cannot show it in place of the
+	// image.
+	t.Run("returns a caption then the image", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateNone)
+		entry := mcpSampleArtifact(workspace.ID, "chart", nil)
+		readFrom := entry
+		readFrom.Revision = entry.Revision + 1
+		image := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+		expectMCPArtifactResolved(mocks, workspace, entry)
+		mocks.artifacts.EXPECT().
+			ReadImageArtifactContent(mock.Anything, entry).
+			Return(artifact.ImageArtifactContent{
+				Artifact: readFrom,
+				Content:  image,
+				MIMEType: "image/png",
+			}, nil).
+			Once()
+
+		result := callMCPTool(t, session, "read_image_artifact", map[string]interface{}{
+			"workspace_name": workspace.Name,
+			"artifact_name":  entry.Name,
+		})
+		assert.False(result.IsError)
+		assert.Nil(result.StructuredContent)
+		assert.Len(result.Content, 2)
+
+		caption, ok := result.Content[0].(*mcp.TextContent)
+		assert.True(ok)
+		assert.Equal(
+			fmt.Sprintf(
+				"artifact 'chart' of workspace 'unit-test-ws': image/png, %d bytes, at revision %d",
+				len(image), readFrom.Revision,
+			),
+			caption.Text,
+		)
+
+		// The bytes cross the wire base64 encoded; the client decodes them back to the original.
+		content, ok := result.Content[1].(*mcp.ImageContent)
+		assert.True(ok)
+		assert.Equal(image, content.Data)
+		assert.Equal("image/png", content.MIMEType)
+	})
+
+	// Case 2: an unknown artifact is answered before any read.
+	t.Run("refuses an unknown artifact before reading", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateReady)
+
+		mocks.workspaces.EXPECT().
+			GetWorkspaceByName(mock.Anything, workspace.Name, nil).
+			Return(workspace, 0, nil).
+			Once()
+		mocks.artifacts.EXPECT().
+			GetArtifactByName(mock.Anything, workspace, "no-such-artifact", nil).
+			Return(models.ArtifactWithHead{}, artifactDBFailure(unknownArtifact("no-such-artifact"))).
+			Once()
+
+		result := callMCPTool(t, session, "read_image_artifact", map[string]interface{}{
+			"workspace_name": workspace.Name,
+			"artifact_name":  "no-such-artifact",
+		})
+		assert.True(result.IsError)
+	})
+
+	// Case 3: a name that is not valid is rejected before any lookup.
+	t.Run("rejects a name that is not valid before any lookup", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, _ := buildMCPToolSession(t)
+
+		result := callMCPTool(t, session, "read_image_artifact", map[string]interface{}{
+			"workspace_name": "unit-test-ws",
+			"artifact_name":  "not a valid name",
+		})
+		assert.True(result.IsError)
+		assert.Contains(mcpResultText(t, result), "read_image_artifact parameters are not valid")
+	})
+
+	// Case 4: the manager owns the format and size checks, and its reason reaches the agent.
+	t.Run("surfaces the manager's refusal", func(t *testing.T) {
+		assert := assert.New(t)
+
+		session, mocks := buildMCPToolSession(t)
+		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateReady)
+		entry := mcpSampleArtifact(workspace.ID, "diagram", nil)
+
+		expectMCPArtifactResolved(mocks, workspace, entry)
+		mocks.artifacts.EXPECT().
+			ReadImageArtifactContent(mock.Anything, entry).
+			Return(artifact.ImageArtifactContent{}, artifactMgrFailure(goutils.NewBadInputError(
+				"artifact is 'image/svg+xml', not a PNG, JPEG, GIF, or WebP image", nil, true,
+			))).
+			Once()
+
+		result := callMCPTool(t, session, "read_image_artifact", map[string]interface{}{
+			"workspace_name": workspace.Name,
+			"artifact_name":  entry.Name,
+		})
+		assert.True(result.IsError)
+		assert.Contains(mcpResultText(t, result), "not a PNG, JPEG, GIF, or WebP image")
 	})
 }

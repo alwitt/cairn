@@ -112,6 +112,10 @@ func TestInstallDefaultServerConfigValues(t *testing.T) {
 		assert.LessOrEqual(
 			config.Artifact.Storage.MaxTextSizeBytes, config.Artifact.Storage.MaxObjectSizeBytes,
 		)
+		// So is an image artifact.
+		assert.LessOrEqual(
+			config.Artifact.Storage.MaxImageSizeBytes, config.Artifact.Storage.MaxObjectSizeBytes,
+		)
 	})
 
 	// Case 2b: the text tool defaults land, and a text edit gets at least one retry.
@@ -122,6 +126,17 @@ func TestInstallDefaultServerConfigValues(t *testing.T) {
 
 		assert.Equal(int64(1024*1024), config.Artifact.Storage.MaxTextSizeBytes)
 		assert.Equal(3, config.Artifact.Storage.TextMaxAttempts)
+	})
+
+	// Case 2c: the image tool default lands. Base64 encoded it must stay under 5 MB, the
+	// strictest per-image limit among the model platforms an agent is likely to run on.
+	t.Run("installs the image tool default", func(t *testing.T) {
+		assert := assert.New(t)
+
+		config := readUnitTestDefaultConfig(t)
+
+		assert.Equal(int64(3*1024*1024), config.Artifact.Storage.MaxImageSizeBytes)
+		assert.Less((config.Artifact.Storage.MaxImageSizeBytes+2)/3*4, int64(5_000_000))
 	})
 
 	// Case 3: the two settings whose default is a security posture rather than a tuning choice.

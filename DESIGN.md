@@ -808,10 +808,10 @@ bound PUT (§6.1) cannot guarantee.
   defense-in-depth on top, not the primary control.
 
 ### 6.6 Inline text path (MCP, no sidecar)
-The text tools (§7.6) move bytes between the **tool call** and the object store. The
-volume is not involved, so no sidecar is either: the content arrives in, or leaves in,
-the MCP request itself, and the service — the sole credential holder (§5.1) — reads
-and writes the object directly. No presigned URL is minted.
+The text tools (§7.6) and the image tool (§7.7) move bytes between the **tool call** and
+the object store. The volume is not involved, so no sidecar is either: the content
+arrives in, or leaves in, the MCP request itself, and the service — the sole credential
+holder (§5.1) — reads and writes the object directly. No presigned URL is minted.
 
 They reuse the existing core functions rather than adding a third write path:
 
@@ -820,6 +820,7 @@ They reuse the existing core functions rather than adding a third write path:
 | `create_text_artifact` | Name pre-check (§7.6.5) → text checks (§7.6.1), including an in-memory sniff that must report a text type → `PutObject` to a server-generated staging key → `RegisterNewArtifact` (§6.1 step 2). Starts at revision `1`. |
 | `edit_text_artifact` | Load the row with its HEAD → `GET` the HEAD's object → text checks → apply the edits → `PutObject` to a staging key → `UpdateArtifactContent` with an **expected revision**, which makes the HEAD move a compare-and-swap (§7.5.2). |
 | `read_text_artifact` | Load the row with its HEAD (the HEAD must have its object) → `GET` that object → text checks → return the requested lines. Nothing is written. |
+| `read_image_artifact` | Load the row with its HEAD (the HEAD must have its object) → image checks on the stored MIME type and size (§7.7) → `GET` that object → return it whole. Nothing is written. |
 
 The staging-key ownership check, size cap, checksum, checksum lookup, server-side MIME
 sniff, new final key, storage object record, and HEAD move all stay inside the core
@@ -832,9 +833,18 @@ staged; reads check it against the HEAD object's `Size` before fetching it. It i
 smaller than the object cap because the content travels inside the MCP JSON, and the
 service holds the whole file in memory to edit it.
 
+**Image size cap.** A separate `artifact.store.maxImageSize` (default 3 MiB; must not
+exceed `maxObjectSize`) bounds `read_image_artifact`. It is checked against the HEAD
+object's `Size` before the fetch, and against what arrives after it. Text can be read
+in parts; an image cannot, so the cap is all or nothing: an image over it cannot be read
+through the tool at all, only downloaded. The image travels base64 encoded, at 4/3 of its
+size, and each model platform caps an image's encoded size (10 MB on the Claude API, 5 MB
+on Amazon Bedrock). Each deployment sets the cap from the platforms its agents run on; the
+default, about 4 MiB encoded, fits both.
+
 **Attempt limit.** `artifact.store.textMaxAttempts` (default 3) bounds how many times an
-edit, or a read, starts over when the artifact changes underneath it (§7.5.2). `1` means
-it never starts over.
+edit, a text read, or an image read starts over when the artifact changes underneath it
+(§7.5.2). `1` means it never starts over.
 
 **A volume copy does not change.** These tools change the artifact. A copy already
 written into a volume by `download_artifact` is a separate file and stays as it was;
@@ -892,6 +902,7 @@ uses.
 | `read_text_artifact` | Object → tool result, for a **plain text** artifact (§7.6.1). Returns a range of lines plus the `revision` they belong to. No sidecar (§6.6). See §7.6.3. |
 | `create_text_artifact` | Tool call → object, a **new** artifact from content sent in the call. The name must be free. No sidecar (§6.6). See §7.6.5. |
 | `edit_text_artifact` | Applies an ordered list of exact-text replacements to an existing text artifact, guarded by a compare-and-swap on `revision` (§7.5.2). No sidecar (§6.6). See §7.6.4. |
+| `read_image_artifact` | Object → tool result, for a PNG, JPEG, GIF, or WebP artifact. Returns the whole image as an MCP `image` content part, after a caption naming its type, size, and `revision`. No sidecar (§6.6). See §7.7. |
 | `list_workspaces` | Read-only. Lists workspaces the agent can use. |
 | `get_workspace` | Read-only. Confirms a workspace exists and reports its `VolumeState` (whether the volume is ready to mount). Deliberately **not** the mount count the REST fetch returns (§7.1): an agent never tears a volume down — that is the operator's job — so the count is a number it could do nothing with. |
 
@@ -1133,8 +1144,9 @@ by when it stopped being used (§8.2.1 item 4). So if other writers commit betwe
 2 and the version limit prunes *V*, *K* can already be an old, unused object, and the
 next sweep may delete it before the GET lands. A failed GET is therefore checked against the row: if the row has moved off
 *K*, the failure counts as a conflict and the edit goes back to step 1; otherwise the
-failure stands. `read_text_artifact` does the same, restarting its read from the newer
-row, so the content it returns always belongs to the revision it reports.
+failure stands. `read_text_artifact` and `read_image_artifact` do the same, restarting
+their read from the newer row, so the content each returns always belongs to the revision
+it reports.
 
 The design does **not** need the revision to stay put between steps 1 and 5. It
 detects a change and refuses the write, so a change costs only a retry. That is the
@@ -1310,6 +1322,48 @@ what `base_revision` changes — is §7.5.2.
 
 Name availability is pre-checked as a fail-fast; the `(WorkspaceID, Name)` constraint
 is the real guard (§7.5). Returns revision `1`.
+
+### 7.7 Image artifact tool
+`read_image_artifact` returns an image artifact's HEAD content as an MCP `image` content
+part, so an agent can see it. Without it, an agent can only download an image into a
+volume, where it has no way to look at it. Like the text tools (§7.6), it carries the
+content in the tool call (§6.6), so:
+- **Parent workspace must exist** (§7.5).
+- **Volume state does not matter.** It works on a workspace whose `VolumeState` is `NONE`.
+- **Lost content is refused** — when the HEAD version has no storage object (`state`
+  `MISSING`), there is nothing to read. Recovery stays with `update_artifact` (§2.2.1).
+
+| Param | Meaning |
+|---|---|
+| `workspace_name`, `artifact_name` | The artifact, by name (§3). |
+
+There is no range: an image cannot be read in parts.
+
+**Formats.** The four formats the model platforms accept as an image: PNG, JPEG, GIF, and
+WebP. The stored `MIMEType` decides, checked before anything is fetched. Unlike text
+(§7.6.1), nothing is checked once the bytes arrive: the stored type was sniffed from
+these same bytes by the same magic-number check a model platform applies, and a storage
+object never changes (§2.3). Two cases are worth naming:
+- An animated PNG sniffs as `image/vnd.mozilla.apng`. It is still a valid PNG, so it is
+  returned as `image/png`; a model sees its first frame.
+- An SVG (`image/svg+xml`) is refused. It is XML text, which `read_text_artifact` reads.
+
+Any other format is refused with a legible error; the artifact is still reachable
+through `download_artifact`.
+
+**Size.** The whole image must fit under `maxImageSize` (§6.6), or it is refused. The
+width and height are not checked. A model platform scales a large image down itself,
+and an image past a platform's pixel limit (8000 px a side on the Claude API) yet under
+the byte cap is rare.
+
+**Result.** Two content parts: a text caption naming the artifact, its MIME type, its
+size, and the `revision` the bytes belong to, then the image. There is **no structured
+result**. Some clients show an agent only the structured result when one exists, which
+would hide the image, so the tool declares no output type.
+
+**Concurrency.** The same as `read_text_artifact` (§7.5.2): if the HEAD moves to a new
+object while the image is being fetched, the read starts over from the newer row, up to
+`textMaxAttempts` (§6.6).
 
 ---
 

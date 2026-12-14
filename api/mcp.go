@@ -286,12 +286,35 @@ type MCPEditTextArtifactParams struct {
 }
 
 // ======================================================================================
+// Image artifact tool call parameters
+//
+// The image tool carries the image in its result, so like the text tools it names no volume
+// path and never touches the volume (see DESIGN §6.6, §7.7).
+
+// MCPReadImageArtifactParams parameters for the read_image_artifact tool.
+//
+// No range: an image cannot be read in parts, so it is returned whole or not at all.
+type MCPReadImageArtifactParams struct {
+	// WorkspaceName name of the workspace holding the artifact
+	WorkspaceName string `json:"workspace_name" validate:"required,valid_name" jsonschema:"name of the workspace holding the artifact; can only contain alphanumeric characters, - and _"`
+
+	// ArtifactName name of the image artifact to read
+	ArtifactName string `json:"artifact_name" validate:"required,valid_name" jsonschema:"name of the image artifact to read; can only contain alphanumeric characters, - and _"`
+}
+
+// ======================================================================================
 // MCP tool call responses
 //
-// The read tools carry one, and so do the two text write tools: their result is the new
-// revision, a value an agent passes back as a later edit's `base_revision`, so it is given as
-// a field alongside the text confirmation. The confirmation is repeated in a `message` field,
-// since some clients show an agent only the structured result when there is one.
+// The read tools other than read_image_artifact carry one, and so do the two text write tools:
+// their result is the new revision, a value an agent passes back as a later edit's
+// `base_revision`, so it is given as a field alongside the text confirmation. The confirmation
+// is repeated in a `message` field, since some clients show an agent only the structured result
+// when there is one.
+//
+// read_image_artifact returns no structured result. Its result is the image itself, as an
+// `image` content part after a short text caption. A client that shows an agent only the
+// structured result when there is one would hide the image, so the tool declares no output type
+// and the SDK adds none.
 //
 // The other action tools return only a plain text confirmation and signal failure through
 // their handler's error return, which the SDK surfaces as `CallToolResult.IsError` - MCP
@@ -580,6 +603,9 @@ These three never touch the volume, so they work whatever its state. A copy of a
 already downloaded into the volume is a separate file and does not change when the artifact
 does; download it again to see the new content.
 
+Likewise, read_image_artifact returns a PNG, JPEG, GIF, or WebP artifact as an image you can
+see, without touching the volume.
+
 You cannot create a workspace or provision its volume; an operator does that. Use get_workspace
 or list_workspaces to find one and check that its volume state is READY, which every tool that
 moves a file between the volume and an artifact requires.
@@ -694,6 +720,8 @@ func (h MCPHandler) RegisterTools(server *mcp.Server) error {
 		h.registerReadTextArtifactTool,
 		h.registerCreateTextArtifactTool,
 		h.registerEditTextArtifactTool,
+		// Image artifact tools
+		h.registerReadImageArtifactTool,
 	}
 	for _, register := range registrations {
 		if err := register(server); err != nil {

@@ -1052,6 +1052,72 @@ func (_c *Manager_MoveArtifactHead_Call) RunAndReturn(run func(ctx context.Conte
 	return _c
 }
 
+// ReadImageArtifactContent provides a mock function for the type Manager
+func (_mock *Manager) ReadImageArtifactContent(ctx context.Context, artifact1 models.ArtifactWithHead) (artifact.ImageArtifactContent, error) {
+	ret := _mock.Called(ctx, artifact1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ReadImageArtifactContent")
+	}
+
+	var r0 artifact.ImageArtifactContent
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.ArtifactWithHead) (artifact.ImageArtifactContent, error)); ok {
+		return returnFunc(ctx, artifact1)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.ArtifactWithHead) artifact.ImageArtifactContent); ok {
+		r0 = returnFunc(ctx, artifact1)
+	} else {
+		r0 = ret.Get(0).(artifact.ImageArtifactContent)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, models.ArtifactWithHead) error); ok {
+		r1 = returnFunc(ctx, artifact1)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Manager_ReadImageArtifactContent_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ReadImageArtifactContent'
+type Manager_ReadImageArtifactContent_Call struct {
+	*mock.Call
+}
+
+// ReadImageArtifactContent is a helper method to define mock.On call
+//   - ctx context.Context
+//   - artifact1 models.ArtifactWithHead
+func (_e *Manager_Expecter) ReadImageArtifactContent(ctx interface{}, artifact1 interface{}) *Manager_ReadImageArtifactContent_Call {
+	return &Manager_ReadImageArtifactContent_Call{Call: _e.mock.On("ReadImageArtifactContent", ctx, artifact1)}
+}
+
+func (_c *Manager_ReadImageArtifactContent_Call) Run(run func(ctx context.Context, artifact1 models.ArtifactWithHead)) *Manager_ReadImageArtifactContent_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 models.ArtifactWithHead
+		if args[1] != nil {
+			arg1 = args[1].(models.ArtifactWithHead)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Manager_ReadImageArtifactContent_Call) Return(imageArtifactContent artifact.ImageArtifactContent, err error) *Manager_ReadImageArtifactContent_Call {
+	_c.Call.Return(imageArtifactContent, err)
+	return _c
+}
+
+func (_c *Manager_ReadImageArtifactContent_Call) RunAndReturn(run func(ctx context.Context, artifact1 models.ArtifactWithHead) (artifact.ImageArtifactContent, error)) *Manager_ReadImageArtifactContent_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ReadTextArtifactContent provides a mock function for the type Manager
 func (_mock *Manager) ReadTextArtifactContent(ctx context.Context, artifact1 models.ArtifactWithHead, offset int, limit *int) (artifact.TextArtifactContent, error) {
 	ret := _mock.Called(ctx, artifact1, offset, limit)

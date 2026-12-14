@@ -314,8 +314,13 @@ type ArtifactStorageConfig struct {
 	// service holds the whole file in memory to edit it (see DESIGN §6.6).
 	MaxTextSizeBytes int64 `mapstructure:"maxTextSize" json:"maxTextSize" validate:"required,gt=0,ltefield=MaxObjectSizeBytes"`
 
-	// TextMaxAttempts how many times a text edit, or a text read, starts over when the artifact
-	// changes underneath it. 1 means it never starts over (see DESIGN §7.5.2).
+	// MaxImageSizeBytes the size cap for any image the image tool reads. An image cannot be read
+	// in parts the way text can, so an image over it cannot be read through the tool at all.
+	// Each deployment sets it from what its agents' model platforms accept (see DESIGN §6.6).
+	MaxImageSizeBytes int64 `mapstructure:"maxImageSize" json:"maxImageSize" validate:"required,gt=0,ltefield=MaxObjectSizeBytes"`
+
+	// TextMaxAttempts how many times a text edit, a text read, or an image read starts over when
+	// the artifact changes underneath it. 1 means it never starts over (see DESIGN §7.5.2).
 	TextMaxAttempts int `mapstructure:"textMaxAttempts" json:"textMaxAttempts" validate:"required,gte=1"`
 
 	// Prefix object key prefix config
@@ -727,6 +732,10 @@ func InstallDefaultServerConfigValues() {
 	// 1 MiB. A text file of this size is already far more than an agent can usefully read or
 	// edit in one tool call, and the whole of it sits in memory while an edit is applied.
 	viper.SetDefault("artifact.store.maxTextSize", 1024*1024)
+	// 3 MiB. The image travels base64 encoded inside the tool result, at 4/3 of its size, so
+	// this is about 4 MiB on the wire: under the per-image limit of every model platform an
+	// agent is likely to run on, the strictest being 5 MB.
+	viper.SetDefault("artifact.store.maxImageSize", 3*1024*1024)
 	// A conflict only arises when another writer commits inside the few calls one edit takes,
 	// so a handful of attempts rides out ordinary contention without masking a hot artifact.
 	viper.SetDefault("artifact.store.textMaxAttempts", 3)

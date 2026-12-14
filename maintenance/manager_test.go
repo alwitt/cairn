@@ -28,6 +28,7 @@ func unitTestStoreConfig() models.ArtifactStorageConfig {
 		DownloadGetURLMaxTTLSecs: 600,
 		MaxObjectSizeBytes:       1024 * 1024,
 		MaxTextSizeBytes:         1024,
+		MaxImageSizeBytes:        2048,
 		TextMaxAttempts:          3,
 		Prefix:                   models.ArtifactKeyConfig{StagingPrefix: "staging", StorePrefix: "store"},
 	}

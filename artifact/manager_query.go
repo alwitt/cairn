@@ -310,40 +310,95 @@ func (m *managerImpl) ReadTextArtifactContent(
 		))
 	}
 
+	entry, raw, err := m.readHeadContent(ctx, artifact, m.textContentRule())
+	if err != nil {
+		return failure(err)
+	}
+
+	lineEnding, err := checkPlainText(raw)
+	if err != nil {
+		return failure(goutils.NewBadInputError(
+			fmt.Sprintf("artifact %s content is not plain text", entry.ID), err, true,
+		))
+	}
+
+	content, totalLines := sliceLines(toLF(string(raw)), offset, limit)
+	return TextArtifactContent{
+		Artifact:   entry,
+		Content:    content,
+		StartLine:  offset,
+		TotalLines: totalLines,
+		LineEnding: lineEnding,
+	}, nil
+}
+
+/*
+ReadImageArtifactContent read the whole of an image artifact.
+
+Only a PNG, JPEG, GIF, or WebP image can be read, and only whole: its stored MIME type and size
+are checked against the image size cap before anything is fetched (see DESIGN §7.7). The MIME
+type it is reported as is returned alongside it.
+
+Nothing is checked once the content arrives. The stored MIME type was sniffed from these same
+bytes when the storage object was recorded, and a storage object never changes.
+
+The content returned always belongs to the revision of the entry returned with it. If the
+artifact moves to a new object while its content is being read, the read starts over against
+the newer entry, up to the configured number of attempts.
+
+	@param ctx context.Context - execution context
+	@param artifact models.ArtifactWithHead - the artifact to read
+	@returns the image and the entry it was read from
+*/
+func (m *managerImpl) ReadImageArtifactContent(
+	ctx context.Context, artifact models.ArtifactWithHead,
+) (ImageArtifactContent, error) {
+	entry, raw, err := m.readHeadContent(ctx, artifact, m.imageContentRule())
+	if err != nil {
+		return ImageArtifactContent{}, models.NewArtifactMangerError(
+			fmt.Sprintf("failed to read image artifact %s", artifact.ID), err, true,
+		)
+	}
+
+	// Content only comes back for an entry whose MIME type passed the image rule, so this finds it.
+	mimeType, _ := imageMIMEType(entry.HeadObject.MIMEType)
+	return ImageArtifactContent{Artifact: entry, Content: raw, MIMEType: mimeType}, nil
+}
+
+/*
+readHeadContent fetch an artifact's HEAD content under a content rule, starting over if the
+artifact moves to a new object while it is being read.
+
+Each attempt is one `readHeadObject`. A revision conflict re-reads the entry and tries again
+against it, up to the configured number of attempts. Any other failure is returned at once.
+
+	@param ctx context.Context - execution context
+	@param artifact models.ArtifactWithHead - the artifact to read
+	@param rule headContentRule - what the caller accepts
+	@returns the entry the content was read from
+	@returns the content
+*/
+func (m *managerImpl) readHeadContent(
+	ctx context.Context, artifact models.ArtifactWithHead, rule headContentRule,
+) (models.ArtifactWithHead, []byte, error) {
 	entry := artifact
 	for attempt := 1; ; attempt++ {
-		raw, err := m.readTextObject(ctx, entry, nil)
-		if err != nil {
-			if !isRevisionConflict(err) || attempt >= m.storeConfig.TextMaxAttempts {
-				return failure(err)
-			}
-			log.
-				WithError(err).
-				WithFields(m.GetLogTagsForContext(ctx)).
-				WithField("artifact", artifact.ID).
-				WithField("attempt", attempt).
-				Debug("Artifact changed while its text was being read; starting over")
-			if entry, err = m.readArtifactEntry(ctx, artifact.ID, nil); err != nil {
-				return failure(err)
-			}
-			continue
+		raw, err := m.readHeadObject(ctx, entry, rule, nil)
+		if err == nil {
+			return entry, raw, nil
 		}
-
-		lineEnding, err := checkPlainText(raw)
-		if err != nil {
-			return failure(goutils.NewBadInputError(
-				fmt.Sprintf("artifact %s content is not plain text", entry.ID), err, true,
-			))
+		if !isRevisionConflict(err) || attempt >= m.storeConfig.TextMaxAttempts {
+			return models.ArtifactWithHead{}, nil, err
 		}
-
-		content, totalLines := sliceLines(toLF(string(raw)), offset, limit)
-		return TextArtifactContent{
-			Artifact:   entry,
-			Content:    content,
-			StartLine:  offset,
-			TotalLines: totalLines,
-			LineEnding: lineEnding,
-		}, nil
+		log.
+			WithError(err).
+			WithFields(m.GetLogTagsForContext(ctx)).
+			WithField("artifact", artifact.ID).
+			WithField("attempt", attempt).
+			Debug("Artifact changed while its content was being read; starting over")
+		if entry, err = m.readArtifactEntry(ctx, artifact.ID, nil); err != nil {
+			return models.ArtifactWithHead{}, nil, err
+		}
 	}
 }
 

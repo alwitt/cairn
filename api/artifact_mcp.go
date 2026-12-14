@@ -339,9 +339,9 @@ func (h MCPHandler) registerRenameArtifactTool(server *mcp.Server) error {
 	)
 }
 
-// mcpTextToolNote the sentence every text tool's description carries: these tools move content
-// through the call, never through the volume (see DESIGN §6.6, §7.6).
-const mcpTextToolNote = "No volume or transfer container is involved, so this works whatever " +
+// mcpInlineToolNote the sentence every text and image tool's description carries: these tools
+// move content through the call, never through the volume (see DESIGN §6.6, §7.6, §7.7).
+const mcpInlineToolNote = "No volume or transfer container is involved, so this works whatever " +
 	"the workspace's volume state."
 
 // registerReadTextArtifactTool register the read_text_artifact tool.
@@ -354,7 +354,7 @@ func (h MCPHandler) registerReadTextArtifactTool(server *mcp.Server) error {
 			"come back with LF line endings, whatever the artifact uses. The content is the " +
 			"artifact's exact text, so any part of it can be copied into edit_text_artifact's " +
 			"old_text as is. The revision returned is what to pass as base_revision to make an " +
-			"edit fail if anything changed since this read. " + mcpTextToolNote
+			"edit fail if anything changed since this read. " + mcpInlineToolNote
 
 	return goutils.MCPAddTool(
 		&h.MCPHandler,
@@ -413,7 +413,7 @@ func (h MCPHandler) registerCreateTextArtifactTool(server *mcp.Server) error {
 		"Store text sent in this call as a NEW plain text artifact. The name must not already " +
 			"be taken in this workspace - use edit_text_artifact to change an existing text " +
 			"artifact. The content is stored exactly as given, and must be plain text. The new " +
-			"artifact starts at revision 1. " + mcpTextToolNote
+			"artifact starts at revision 1. " + mcpInlineToolNote
 
 	return goutils.MCPAddTool(
 		&h.MCPHandler,
@@ -475,7 +475,7 @@ func (h MCPHandler) registerEditTextArtifactTool(server *mcp.Server) error {
 			"LF line endings; the artifact keeps its own line ending. If someone else changes the " +
 			"artifact at the same time, your edits are applied again to the newer text, and fail " +
 			"if an old_text no longer matches; pass base_revision to fail instead whenever " +
-			"anything changed since your read. Returns the new revision. " + mcpTextToolNote
+			"anything changed since your read. Returns the new revision. " + mcpInlineToolNote
 
 	return goutils.MCPAddTool(
 		&h.MCPHandler,
@@ -522,6 +522,75 @@ func (h MCPHandler) registerEditTextArtifactTool(server *mcp.Server) error {
 			return goutils.MCPTextResult(message),
 				MCPEditTextArtifactResp{Message: message, Revision: updated.Revision},
 				nil
+		},
+	)
+}
+
+// registerReadImageArtifactTool register the read_image_artifact tool.
+//
+// The image counterpart of read_text_artifact: the image goes out in the result, so no
+// container runs (see DESIGN §6.6, §7.7).
+func (h MCPHandler) registerReadImageArtifactTool(server *mcp.Server) error {
+	toolName := "read_image_artifact"
+	toolDescription :=
+		"Return an image artifact as an image you can see. Only a PRESENT artifact holding a " +
+			"PNG, JPEG, GIF, or WebP image can be read, and only whole: an image over this " +
+			"deployment's image size cap cannot be read this way. Use download_artifact for " +
+			"such an image and for any other format. An SVG is text; read it with " +
+			"read_text_artifact. The result also names the image's type, size, and revision. " +
+			mcpInlineToolNote
+
+	return goutils.MCPAddTool(
+		&h.MCPHandler,
+		server,
+		&mcp.Tool{Name: toolName, Description: toolDescription},
+		func(
+			ctxt context.Context, _ *mcp.CallToolRequest, in MCPReadImageArtifactParams,
+		) (*mcp.CallToolResult, any, error) {
+			if err := h.validator.Struct(&in); err != nil {
+				return nil, nil, goutils.NewValidationError(
+					"read_image_artifact parameters are not valid", err, true,
+				)
+			}
+
+			_, artifactEntry, err := h.resolveArtifact(ctxt, in.WorkspaceName, in.ArtifactName)
+			if err != nil {
+				return nil, nil, goutils.NewRuntimeError(
+					fmt.Sprintf(
+						"Failed to fetch artifact '%s' of workspace '%s'",
+						in.ArtifactName, in.WorkspaceName,
+					), err, true,
+				)
+			}
+
+			// The state, MIME type, and size checks all live in the manager, so none is
+			// repeated here (see DESIGN §7.7).
+			read, err := h.artifactMgr.ReadImageArtifactContent(ctxt, artifactEntry)
+			if err != nil {
+				return nil, nil, goutils.NewRuntimeError(
+					fmt.Sprintf(
+						"Failed to read artifact '%s' of workspace '%s'",
+						in.ArtifactName, in.WorkspaceName,
+					), err, true,
+				)
+			}
+
+			// The caption comes first, so an agent knows what it is looking at.
+			//
+			// `ImageContent.Data` takes the raw image bytes, whatever its SDK doc comment says
+			// about base64. The SDK marshals it with `encoding/json`, which writes a `[]byte` as
+			// a base64 string, so encoding it here would encode it twice.
+			caption := fmt.Sprintf(
+				"artifact '%s' of workspace '%s': %s, %d bytes, at revision %d",
+				in.ArtifactName, in.WorkspaceName, read.MIMEType, len(read.Content),
+				read.Artifact.Revision,
+			)
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{Text: caption},
+					&mcp.ImageContent{Data: read.Content, MIMEType: read.MIMEType},
+				},
+			}, nil, nil
 		},
 	)
 }

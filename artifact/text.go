@@ -50,12 +50,7 @@ decides (see DESIGN §7.6.1).
 	@returns whether the type names a plain text format
 */
 func isTextMIMEType(mimeType string) bool {
-	// A sniffed type carries parameters, e.g. `text/plain; charset=utf-8`. A malformed parameter
-	// list still leaves a usable base type, so fall back to what precedes the first ';'.
-	mediaType, _, err := mime.ParseMediaType(mimeType)
-	if err != nil {
-		mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0]))
-	}
+	mediaType := baseMediaType(mimeType)
 
 	switch {
 	case strings.HasPrefix(mediaType, "text/"):
@@ -65,6 +60,23 @@ func isTextMIMEType(mimeType string) bool {
 	default:
 		return textApplicationMIMETypes[mediaType]
 	}
+}
+
+/*
+baseMediaType the media type of a MIME type, without its parameters, in lower case.
+
+A sniffed type carries parameters, e.g. `text/plain; charset=utf-8`. A malformed parameter list
+still leaves a usable base type, so what precedes the first ';' is used when parsing fails.
+
+	@param mimeType string - the MIME type, with or without parameters
+	@returns the media type alone
+*/
+func baseMediaType(mimeType string) string {
+	mediaType, _, err := mime.ParseMediaType(mimeType)
+	if err != nil {
+		return strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0]))
+	}
+	return mediaType
 }
 
 /*

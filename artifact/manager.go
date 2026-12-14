@@ -44,6 +44,18 @@ type TextArtifactContent struct {
 	LineEnding models.TextLineEndingENUM
 }
 
+// ImageArtifactContent the content of an image artifact
+type ImageArtifactContent struct {
+	// Artifact the artifact entry the content was read from. Its revision is the one the
+	// content belongs to.
+	Artifact models.ArtifactWithHead
+	// Content the image, whole, as stored
+	Content []byte
+	// MIMEType the MIME type to report the image as, with no parameters. One of `image/png`,
+	// `image/jpeg`, `image/gif`, or `image/webp`.
+	MIMEType string
+}
+
 // Manager artifact manager
 type Manager interface {
 	/*
@@ -497,6 +509,25 @@ type Manager interface {
 	) (TextArtifactContent, error)
 
 	/*
+		ReadImageArtifactContent read the whole of an image artifact.
+
+		Only a PNG, JPEG, GIF, or WebP image can be read, and only whole: its stored MIME type
+		and size are checked against the image size cap before anything is fetched (see DESIGN
+		§7.7). The MIME type it is reported as is returned alongside it.
+
+		The content returned always belongs to the revision of the entry returned with it. If
+		the artifact moves to a new object while its content is being read, the read starts over
+		against the newer entry, up to the configured number of attempts.
+
+			@param ctx context.Context - execution context
+			@param artifact models.ArtifactWithHead - the artifact to read
+			@returns the image and the entry it was read from
+	*/
+	ReadImageArtifactContent(
+		ctx context.Context, artifact models.ArtifactWithHead,
+	) (ImageArtifactContent, error)
+
+	/*
 		RenameArtifact change an artifact's name.
 
 		A pure DB update - object keys carry a random suffix rather than the name, so a rename
@@ -796,25 +827,69 @@ func (m *managerImpl) enforceSizeCap(size int64, subject string) error {
 	return nil
 }
 
-// enforceTextSizeCap reject text larger than the text size cap.
-//
-// The text tools hold a whole file in memory and carry it inside the MCP request, so they work
-// under a cap far below the single-PUT one (see DESIGN §6.6). Every text read, edit, and stage
-// routes through here.
-func (m *managerImpl) enforceTextSizeCap(size int64, subject string) error {
-	if size > m.storeConfig.MaxTextSizeBytes {
+// headContentRule what one kind of reader accepts of an artifact's HEAD content: which MIME
+// types, and how many bytes.
+type headContentRule struct {
+	// accepts whether a stored MIME type names content of this kind
+	accepts func(mimeType string) bool
+	// refusal what an artifact of any other MIME type is not, e.g. "not a plain text artifact"
+	refusal string
+	// maxSize the most bytes of content the reader holds
+	maxSize int64
+	// capName names the size cap in errors, e.g. "text size cap"
+	capName string
+}
+
+// enforceSizeCap reject content larger than the rule's size cap.
+func (r headContentRule) enforceSizeCap(size int64, subject string) error {
+	if size > r.maxSize {
 		return goutils.NewBadInputError(
-			fmt.Sprintf(
-				"%s is %d bytes, over the %d byte text size cap",
-				subject, size, m.storeConfig.MaxTextSizeBytes,
-			), nil, true,
+			fmt.Sprintf("%s is %d bytes, over the %d byte %s", subject, size, r.maxSize, r.capName),
+			nil,
+			true,
 		)
 	}
 	return nil
 }
 
-// isRevisionConflict whether a failure is a revision conflict, which a text read or edit may
-// start over on.
+// textContentRule the rule the text tools hold content to.
+//
+// The text tools hold a whole file in memory and carry it inside the MCP request, so they work
+// under a cap far below the single-PUT one (see DESIGN §6.6).
+func (m *managerImpl) textContentRule() headContentRule {
+	return headContentRule{
+		accepts: isTextMIMEType,
+		refusal: "not a plain text artifact",
+		maxSize: m.storeConfig.MaxTextSizeBytes,
+		capName: "text size cap",
+	}
+}
+
+// imageContentRule the rule the image tool holds content to.
+//
+// An image cannot be read in parts, so an image over the cap cannot be read at all (see DESIGN
+// §6.6, §7.7).
+func (m *managerImpl) imageContentRule() headContentRule {
+	return headContentRule{
+		accepts: func(mimeType string) bool {
+			_, ok := imageMIMEType(mimeType)
+			return ok
+		},
+		refusal: "not a PNG, JPEG, GIF, or WebP image",
+		maxSize: m.storeConfig.MaxImageSizeBytes,
+		capName: "image size cap",
+	}
+}
+
+// enforceTextSizeCap reject text larger than the text size cap.
+//
+// Staging text routes through here; reading it applies the same rule through `readHeadObject`.
+func (m *managerImpl) enforceTextSizeCap(size int64, subject string) error {
+	return m.textContentRule().enforceSizeCap(size, subject)
+}
+
+// isRevisionConflict whether a failure is a revision conflict, which a text read or edit, or an
+// image read, may start over on.
 func isRevisionConflict(err error) bool {
 	var conflict models.ArtifactRevisionConflictError
 	return errors.As(err, &conflict)
@@ -823,15 +898,7 @@ func isRevisionConflict(err error) bool {
 /*
 readTextObject fetch a plain text artifact's content from the object store.
 
-The checks that need no content come first - the HEAD must have its storage object, of a
-text MIME type, under the text size cap - so refusing a non-text or oversized artifact costs
-nothing.
-
-A failed fetch is not taken at face value. The entry may have changed while the fetch was in
-flight: HEAD may have moved, or its bytes may have been found lost. The entry is read again
-to tell that apart: if its HEAD now has a different storage object, or none, the failure is
-reported as a revision conflict, which a caller can start over on. The next attempt then
-reads the new HEAD, or refuses the lost content. Otherwise the fetch failure stands.
+`readHeadObject` under the text content rule.
 
 	@param ctx context.Context - execution context
 	@param entry models.ArtifactWithHead - the artifact entry whose HEAD content to fetch
@@ -843,6 +910,36 @@ reads the new HEAD, or refuses the lost content. Otherwise the fetch failure sta
 func (m *managerImpl) readTextObject(
 	ctx context.Context, entry models.ArtifactWithHead, activeSession db.Database,
 ) ([]byte, error) {
+	return m.readHeadObject(ctx, entry, m.textContentRule(), activeSession)
+}
+
+/*
+readHeadObject fetch an artifact's HEAD content from the object store, under a content rule.
+
+The checks that need no content come first - the HEAD must have its storage object, of a MIME
+type the rule accepts, under the rule's size cap - so refusing the wrong kind of artifact, or
+an oversized one, costs nothing.
+
+A failed fetch is not taken at face value. The entry may have changed while the fetch was in
+flight: HEAD may have moved, or its bytes may have been found lost. The entry is read again
+to tell that apart: if its HEAD now has a different storage object, or none, the failure is
+reported as a revision conflict, which a caller can start over on. The next attempt then
+reads the new HEAD, or refuses the lost content. Otherwise the fetch failure stands.
+
+	@param ctx context.Context - execution context
+	@param entry models.ArtifactWithHead - the artifact entry whose HEAD content to fetch
+	@param rule headContentRule - what the caller accepts
+	@param activeSession db.Database - if set, this is an existing open DB persistence
+	    layer transaction, and function will perform additional persistence operations
+	    within it.
+	@returns the content
+*/
+func (m *managerImpl) readHeadObject(
+	ctx context.Context,
+	entry models.ArtifactWithHead,
+	rule headContentRule,
+	activeSession db.Database,
+) ([]byte, error) {
 	object := entry.HeadObject
 	if object == nil {
 		return nil, goutils.NewConsistencyError(
@@ -853,23 +950,23 @@ func (m *managerImpl) readTextObject(
 		)
 	}
 
-	if !isTextMIMEType(object.MIMEType) {
+	if !rule.accepts(object.MIMEType) {
 		return nil, goutils.NewBadInputError(
-			fmt.Sprintf(
-				"artifact %s is '%s', not a plain text artifact", entry.ID, object.MIMEType,
-			), nil, true,
+			fmt.Sprintf("artifact %s is '%s', %s", entry.ID, object.MIMEType, rule.refusal),
+			nil,
+			true,
 		)
 	}
 
 	subject := fmt.Sprintf("artifact %s", entry.ID)
-	if err := m.enforceTextSizeCap(object.Size, subject); err != nil {
+	if err := rule.enforceSizeCap(object.Size, subject); err != nil {
 		return nil, err
 	}
 
-	content, fetchErr := m.fetchObjectContent(ctx, object.ObjectKey, m.storeConfig.MaxTextSizeBytes)
+	content, fetchErr := m.fetchObjectContent(ctx, object.ObjectKey, rule.maxSize)
 	if fetchErr == nil {
 		// The object's size was checked above, but what arrived is what is held in memory.
-		if err := m.enforceTextSizeCap(int64(len(content)), subject); err != nil {
+		if err := rule.enforceSizeCap(int64(len(content)), subject); err != nil {
 			return nil, err
 		}
 		return content, nil
