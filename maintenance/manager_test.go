@@ -38,10 +38,8 @@ func unitTestStoreConfig() models.ArtifactStorageConfig {
 // pass against another.
 func unitTestMaintenanceConfig() models.MaintenanceConfig {
 	return models.MaintenanceConfig{
-		MaintenanceSweepIntSec:             60,
 		OrphanedObjectAgeOutSec:            3600,
 		UnreferencedStorageObjectAgeOutSec: 14400,
-		TerminalTaskAgeOutSec:              7200,
 	}
 }
 
@@ -199,12 +197,10 @@ func TestNewManager(t *testing.T) {
 		// One field zeroed per entry, off an otherwise valid config, so the case that fails names
 		// the one window that was not accepted.
 		for name, corrupt := range map[string]func(*models.MaintenanceConfig){
-			"sweep interval":      func(c *models.MaintenanceConfig) { c.MaintenanceSweepIntSec = 0 },
 			"object grace window": func(c *models.MaintenanceConfig) { c.OrphanedObjectAgeOutSec = 0 },
 			"unreferenced object window": func(c *models.MaintenanceConfig) {
 				c.UnreferencedStorageObjectAgeOutSec = 0
 			},
-			"task retention window": func(c *models.MaintenanceConfig) { c.TerminalTaskAgeOutSec = 0 },
 		} {
 			broken := unitTestMaintenanceConfig()
 			corrupt(&broken)

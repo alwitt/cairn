@@ -21,11 +21,20 @@ import (
 // serverArgs the arguments the API server sub-command is run with
 type serverArgs struct {
 	ConfigFile string `validate:"required,file"`
+
+	// SQLPassword cairn's database user password
+	SQLPassword string `validate:"required"`
+
+	// S3Creds the object store credentials. Both keys are `validate:"required"`.
+	S3Creds goutils.S3Credentials
 }
 
-// maintainerArgs the arguments the maintainer sub-command is run with
-type maintainerArgs struct {
+// workerArgs the arguments the worker sub-command is run with
+type workerArgs struct {
 	ConfigFile string `validate:"required,file"`
+
+	// WorkConfigFile the work config file: which parts this worker runs, and how
+	WorkConfigFile string `validate:"required,file"`
 
 	// TaskingSQLPassword the Task Engine database's user password.
 	//
@@ -33,19 +42,35 @@ type maintainerArgs struct {
 	// separate database (see models.SQLPersistenceConfig.TaskEngine), which a deployment is free
 	// to place on a different server under a different user.
 	TaskingSQLPassword string `validate:"required"`
+
+	// SQLPassword cairn's database user password. Needed only when the runner supports
+	// `maintenance`; runWorker checks it after it reads the work config.
+	SQLPassword string
+
+	// S3Creds the object store credentials. Needed only when the runner supports `maintenance`;
+	// runWorker checks them after it reads the work config.
+	S3Creds goutils.S3Credentials `validate:"-"`
+
+	// WorkerName the receiver's name. The Work Operator checks it when the runner is on.
+	WorkerName string
+
+	// SchedulerInstance i, this scheduler instance's index
+	SchedulerInstance int
+
+	// SchedulerInstances M, how many scheduler instances share the partitions
+	SchedulerInstances int
 }
 
 type cliArgs struct {
-	JSONLog     bool
-	LogLevel    string `validate:"required,oneof=debug info warn error"`
-	Hostname    string
-	SQLPassword string `validate:"required"`
+	JSONLog  bool
+	LogLevel string `validate:"required,oneof=debug info warn error"`
+	Hostname string
 }
 
 /*
 runnable the lifecycle every application entry point exposes.
 
-Both `app.Server` and `app.Maintainer` satisfy it as written, which is what lets one startup and
+Both `app.Server` and `app.Worker` satisfy it as written, which is what lets one startup and
 shutdown routine serve either of them.
 */
 type runnable interface {
@@ -56,13 +81,11 @@ type runnable interface {
 	Stop(ctx context.Context) error
 }
 
-var s3Creds goutils.S3Credentials
-
 var cmdArgs cliArgs
 
 var svrArgs serverArgs
 
-var mtnArgs maintainerArgs
+var wkrArgs workerArgs
 
 var logTags log.Fields
 
@@ -111,29 +134,6 @@ func main() {
 				Destination: &cmdArgs.LogLevel,
 				Required:    false,
 			},
-			// SQL Persistence
-			&cli.StringFlag{
-				Name:        "sql-pw",
-				Usage:       "SQL DB User Password",
-				EnvVars:     []string{"CAIRN_APP_SQL_PASSWORD"},
-				Destination: &cmdArgs.SQLPassword,
-				Required:    true,
-			},
-			// Object Store
-			&cli.StringFlag{
-				Name:        "s3-access-key",
-				Usage:       "Object Store Access Key",
-				EnvVars:     []string{"CAIRN_S3_ACCESS_KEY"},
-				Destination: &s3Creds.AccessKey,
-				Required:    true,
-			},
-			&cli.StringFlag{
-				Name:        "s3-secret-key",
-				Usage:       "Object Store Secret Key",
-				EnvVars:     []string{"CAIRN_S3_SECRET_KEY"},
-				Destination: &s3Creds.SecretAccessKey,
-				Required:    true,
-			},
 		},
 		Commands: []*cli.Command{
 			{
@@ -141,31 +141,75 @@ func main() {
 				Aliases:     []string{"svr"},
 				Usage:       "Run application server",
 				Description: "Start the REST API server",
-				Flags: []cli.Flag{
-					// Config file
-					configFileFlag(&svrArgs.ConfigFile),
-				},
+				Flags: append(
+					[]cli.Flag{
+						// Config file
+						configFileFlag(&svrArgs.ConfigFile),
+					},
+					credentialFlags(&svrArgs.SQLPassword, &svrArgs.S3Creds, true)...,
+				),
 				Action: runApplicationServer,
 			},
 			{
-				Name:    "maintainer",
-				Aliases: []string{"mtn"},
-				Usage:   "Run data maintenance daemon",
-				Description: "Start the periodic data maintenance loop. MUST run as a single " +
-					"instance - unlike the API server, this daemon does not scale horizontally",
-				Flags: []cli.Flag{
-					// Config file
-					configFileFlag(&mtnArgs.ConfigFile),
-					// Task Engine SQL Persistence
-					&cli.StringFlag{
-						Name:        "tasking-sql-pw",
-						Usage:       "Task Engine SQL DB User Password",
-						EnvVars:     []string{"CAIRN_TASKING_SQL_PASSWORD"},
-						Destination: &mtnArgs.TaskingSQLPassword,
-						Required:    true,
+				Name:    "worker",
+				Aliases: []string{"wkr"},
+				Usage:   "Run a background work worker",
+				Description: "Start a worker. Its work config file decides which parts it runs: " +
+					"the Work Scheduler, the Periodic Trigger and the Work Runner. Workers can run " +
+					"side by side, but each active timer and each scheduler index must run on " +
+					"exactly one worker. --sql-pw, --s3-access-key and --s3-secret-key are needed " +
+					"only when the runner supports maintenance",
+				Flags: append(
+					[]cli.Flag{
+						// Config files
+						configFileFlag(&wkrArgs.ConfigFile),
+						&cli.StringFlag{
+							Name:        "work-config-file",
+							Usage:       "Work config file",
+							Aliases:     []string{"w"},
+							EnvVars:     []string{"CAIRN_WORK_CONFIG_FILE"},
+							Destination: &wkrArgs.WorkConfigFile,
+							Required:    true,
+						},
+						// Task Engine SQL Persistence
+						&cli.StringFlag{
+							Name:        "tasking-sql-pw",
+							Usage:       "Task Engine SQL DB User Password",
+							EnvVars:     []string{"CAIRN_TASKING_SQL_PASSWORD"},
+							Destination: &wkrArgs.TaskingSQLPassword,
+							Required:    true,
+						},
+						// Worker instance
+						&cli.StringFlag{
+							Name: "worker-name",
+							Usage: "The Task Engine receiver's name. Unique per worker, and the " +
+								"same across that worker's restarts. Needed when the runner is on",
+							EnvVars:     []string{"CAIRN_WORKER_NAME"},
+							Destination: &wkrArgs.WorkerName,
+							Required:    false,
+						},
+						&cli.IntFlag{
+							Name:        "scheduler-instance",
+							Usage:       "This scheduler instance's index i, in [0, M)",
+							EnvVars:     []string{"CAIRN_SCHEDULER_INSTANCE"},
+							Value:       0,
+							DefaultText: "0",
+							Destination: &wkrArgs.SchedulerInstance,
+							Required:    false,
+						},
+						&cli.IntFlag{
+							Name:        "scheduler-instances",
+							Usage:       "M, how many scheduler instances share the partitions",
+							EnvVars:     []string{"CAIRN_SCHEDULER_INSTANCES"},
+							Value:       1,
+							DefaultText: "1",
+							Destination: &wkrArgs.SchedulerInstances,
+							Required:    false,
+						},
 					},
-				},
-				Action: runMaintainer,
+					credentialFlags(&wkrArgs.SQLPassword, &wkrArgs.S3Creds, false)...,
+				),
+				Action: runWorker,
 			},
 		},
 	}
@@ -203,6 +247,47 @@ func configFileFlag(dest *string) cli.Flag {
 		EnvVars:     []string{"CAIRN_CONFIG_FILE"},
 		Destination: dest,
 		Required:    true,
+	}
+}
+
+/*
+credentialFlags define the flags for cairn's DB password and the object store keys.
+
+Shared by every sub-command that takes them, as configFileFlag is, so the names and environment
+variables can't come to differ between them.
+
+	@param sqlPassword *string - where cairn's DB password is stored
+	@param s3Creds *goutils.S3Credentials - where the object store keys are stored
+	@param required bool - whether urfave/cli requires the flags
+	@returns the credential flags
+*/
+func credentialFlags(
+	sqlPassword *string, s3Creds *goutils.S3Credentials, required bool,
+) []cli.Flag {
+	return []cli.Flag{
+		// SQL Persistence
+		&cli.StringFlag{
+			Name:        "sql-pw",
+			Usage:       "SQL DB User Password",
+			EnvVars:     []string{"CAIRN_APP_SQL_PASSWORD"},
+			Destination: sqlPassword,
+			Required:    required,
+		},
+		// Object Store
+		&cli.StringFlag{
+			Name:        "s3-access-key",
+			Usage:       "Object Store Access Key",
+			EnvVars:     []string{"CAIRN_S3_ACCESS_KEY"},
+			Destination: &s3Creds.AccessKey,
+			Required:    required,
+		},
+		&cli.StringFlag{
+			Name:        "s3-secret-key",
+			Usage:       "Object Store Secret Key",
+			EnvVars:     []string{"CAIRN_S3_SECRET_KEY"},
+			Destination: &s3Creds.SecretAccessKey,
+			Required:    required,
+		},
 	}
 }
 
@@ -255,16 +340,24 @@ func prepareRuntime() (*validator.Validate, error) {
 		return nil, err
 	}
 
-	// Process S3 config
-	if err := validate.Struct(&s3Creds); err != nil {
-		log.
-			WithError(err).
-			WithFields(goutils.UpdateCodePositionInTags(logTags)).
-			Error("Invalid object store credentials")
-		return nil, err
-	}
-
 	return validate, nil
+}
+
+/*
+configCredentials the credentials an entry point installs onto the common config.
+
+Each is optional. A nil field is left unset, for an entry point that doesn't use that database or
+the object store.
+*/
+type configCredentials struct {
+	// SQLPassword cairn's database user password
+	SQLPassword *string
+
+	// TaskingSQLPassword the Task Engine database's user password
+	TaskingSQLPassword *string
+
+	// S3 the object store credentials
+	S3 *goutils.S3Credentials
 }
 
 /*
@@ -273,14 +366,11 @@ the result.
 
 	@param validate *validator.Validate - the validator to check the config with
 	@param configFile string - the server config file to read
-	@param taskingSQLPassword *string - the Task Engine database's user password. Optional, and
-	    left nil by an entry point that opens no Task Engine database - an empty password installed
-	    for the sake of installing one would only put an unwanted `password=` into a connection
-	    string that never asked for it.
+	@param creds configCredentials - the credentials to install. A nil field is left unset.
 	@returns the application config
 */
 func loadApplicationConfig(
-	validate *validator.Validate, configFile string, taskingSQLPassword *string,
+	validate *validator.Validate, configFile string, creds configCredentials,
 ) (models.ApplicationConfig, error) {
 	var configs models.ApplicationConfig
 
@@ -305,12 +395,16 @@ func loadApplicationConfig(
 	}
 
 	// Install credentials - SQL
-	configs.Persistence.SQL.Application.Password = &cmdArgs.SQLPassword
-	if taskingSQLPassword != nil {
-		configs.Persistence.SQL.TaskEngine.Password = taskingSQLPassword
+	if creds.SQLPassword != nil {
+		configs.Persistence.SQL.Application.Password = creds.SQLPassword
+	}
+	if creds.TaskingSQLPassword != nil {
+		configs.Persistence.SQL.TaskEngine.Password = creds.TaskingSQLPassword
 	}
 	// Install credentials - Object Store
-	configs.Artifact.ObjectStore.Creds = s3Creds
+	if creds.S3 != nil {
+		configs.Artifact.ObjectStore.Creds = *creds.S3
+	}
 
 	if err := validate.Struct(&configs); err != nil {
 		log.
@@ -322,6 +416,54 @@ func loadApplicationConfig(
 	}
 
 	return configs, nil
+}
+
+/*
+loadWorkConfig read the work config file, and check it against the queues in the common config.
+
+It reads the file with its own viper instance. The common config uses viper's global instance,
+and the two must not mix.
+
+	@param validate *validator.Validate - the validator to check the config with
+	@param workConfigFile string - the work config file to read
+	@param queues models.TaskingQueuesConfig - the queues from the common config
+	@returns the work config
+*/
+func loadWorkConfig(
+	validate *validator.Validate, workConfigFile string, queues models.TaskingQueuesConfig,
+) (models.WorkConfig, error) {
+	var workConfig models.WorkConfig
+
+	workViper := viper.New()
+	models.InstallDefaultWorkConfigValues(workViper)
+	workViper.SetConfigFile(workConfigFile)
+	if err := workViper.ReadInConfig(); err != nil {
+		log.
+			WithError(err).
+			WithFields(goutils.UpdateCodePositionInTags(logTags)).
+			WithField("file", workConfigFile).
+			Error("Failed to read work config file")
+		return workConfig, err
+	}
+	if err := workViper.Unmarshal(&workConfig); err != nil {
+		log.
+			WithError(err).
+			WithFields(goutils.UpdateCodePositionInTags(logTags)).
+			WithField("file", workConfigFile).
+			Error("Work config content not valid")
+		return workConfig, err
+	}
+
+	if err := workConfig.Validate(validate, queues); err != nil {
+		log.
+			WithError(err).
+			WithFields(goutils.UpdateCodePositionInTags(logTags)).
+			WithField("file", workConfigFile).
+			Error("Work config failed validation")
+		return workConfig, err
+	}
+
+	return workConfig, nil
 }
 
 /*
@@ -397,7 +539,10 @@ func runApplicationServer(ctx *cli.Context) error {
 	}
 
 	// The server opens no Task Engine database, so it is not asked for that credential.
-	configs, err := loadApplicationConfig(validate, svrArgs.ConfigFile, nil)
+	configs, err := loadApplicationConfig(validate, svrArgs.ConfigFile, configCredentials{
+		SQLPassword: &svrArgs.SQLPassword,
+		S3:          &svrArgs.S3Creds,
+	})
 	if err != nil {
 		return err
 	}
@@ -420,47 +565,87 @@ func runApplicationServer(ctx *cli.Context) error {
 }
 
 /*
-runMaintainer run the cairn data maintenance daemon.
+checkMaintenanceCredentials check the credentials the maintenance processor needs: cairn's DB
+password and the object store keys.
 
-A separate entry point from the API server rather than a component of it, because the two do not
-scale alike. The API server's replicas are interchangeable; this daemon's are not - the Task Engine
-worker name it runs under has to be unique per replica (see models.TaskEngineConfig.WorkerName),
-and a second replica's sweep timer would only raise requests for work the first one's already
-covers. So it is deployed as a singleton, on its own.
+Only a worker whose runner supports `maintenance` needs them. That depends on the work config, so
+urfave/cli can't mark the flags required.
+
+	@param validate *validator.Validate - the validator to check the keys with
+	@returns nil when they are all set
 */
-func runMaintainer(ctx *cli.Context) error {
+func checkMaintenanceCredentials(validate *validator.Validate) error {
+	if wkrArgs.SQLPassword == "" {
+		return models.NewBootStrapError(
+			"--sql-pw is required when the runner supports maintenance", nil, true,
+		)
+	}
+	if err := validate.Struct(&wkrArgs.S3Creds); err != nil {
+		return models.NewBootStrapError(
+			"--s3-access-key and --s3-secret-key are required when the runner supports maintenance",
+			err, true,
+		)
+	}
+	return nil
+}
+
+/*
+runWorker run a cairn worker.
+
+Its work config file decides which parts it runs: the Work Scheduler, the Periodic Trigger and the
+Work Runner. Workers can run side by side, but each active timer and each scheduler index must run
+on exactly one worker. Each worker name must be unique, and the same across that worker's
+restarts.
+*/
+func runWorker(ctx *cli.Context) error {
 	validate, err := prepareRuntime()
 	if err != nil {
 		return err
 	}
 
-	// Process maintainer config
-	if err := validate.Struct(&mtnArgs); err != nil {
+	// Process worker config
+	if err := validate.Struct(&wkrArgs); err != nil {
 		log.
 			WithError(err).
 			WithFields(goutils.UpdateCodePositionInTags(logTags)).
-			Error("Invalid maintainer args")
+			Error("Invalid worker args")
 		return err
 	}
 
-	configs, err := loadApplicationConfig(validate, mtnArgs.ConfigFile, &mtnArgs.TaskingSQLPassword)
+	configs, err := loadApplicationConfig(validate, wkrArgs.ConfigFile, configCredentials{
+		SQLPassword:        &wkrArgs.SQLPassword,
+		TaskingSQLPassword: &wkrArgs.TaskingSQLPassword,
+		S3:                 &wkrArgs.S3Creds,
+	})
 	if err != nil {
 		return err
+	}
+
+	workConfig, err := loadWorkConfig(validate, wkrArgs.WorkConfigFile, configs.TaskEngine.Queues)
+	if err != nil {
+		return err
+	}
+
+	if workConfig.Tasks.Supports(models.TaskTypeMaintenance) {
+		if err := checkMaintenanceCredentials(validate); err != nil {
+			log.
+				WithError(err).
+				WithFields(goutils.UpdateCodePositionInTags(logTags)).
+				Error("Invalid worker args")
+			return err
+		}
 	}
 
 	// ------------------------------------------------------------------------------------
-	// Build and start maintainer
+	// Build and start worker
 
-	maintainer, err := app.BuildNewMaintainer(ctx.Context, configs)
-	if err != nil {
-		log.
-			WithError(err).
-			WithFields(goutils.UpdateCodePositionInTags(logTags)).
-			Error("Maintainer construction failed")
-		return err
-	}
+	worker := app.BuildNewWorker(ctx.Context, configs, workConfig, app.WorkerFlags{
+		Name:               wkrArgs.WorkerName,
+		SchedulerInstance:  wkrArgs.SchedulerInstance,
+		SchedulerInstances: wkrArgs.SchedulerInstances,
+	})
 
 	// Buffered so a failing Task Engine goroutine never blocks on the send; sized for the
-	// engine's receiver and scheduler, each of which reports at most one fault.
-	return runUntilShutdown(ctx.Context, "maintainer", maintainer, 2)
+	// scheduler group and the receiver, each of which reports at most one fault.
+	return runUntilShutdown(ctx.Context, "worker", worker, 2)
 }

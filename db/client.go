@@ -26,9 +26,27 @@ func GetSqliteDialector(dbFile string) gorm.Dialector {
 }
 
 /*
+quoteDSNValue quote one value for a Postgres key/value connection string.
+
+A bare value ends at the first space, and a quote starts a quoted value. So a password with a
+space or a quote in it would break the connection string. Inside single quotes, only `\` and `'`
+need escaping.
+
+	@param value string - the value to quote
+	@returns the quoted value
+*/
+func quoteDSNValue(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, `'`, `\'`)
+	return "'" + value + "'"
+}
+
+/*
 GetPostgresDialector define Postgres driver dialector
 
-	@param config common.PostgresConfig - connection config
+Each string value in the connection string is quoted, so it reaches the driver as it is.
+
+	@param config models.PostgresConfig - connection config
 	@returns GORM Postgres dialector
 */
 func GetPostgresDialector(config models.PostgresConfig) (gorm.Dialector, error) {
@@ -39,14 +57,16 @@ func GetPostgresDialector(config models.PostgresConfig) (gorm.Dialector, error) 
 		* Whether to use SSL
 	*/
 	configParams := []string{
-		fmt.Sprintf("host=%s", config.Host),
+		fmt.Sprintf("host=%s", quoteDSNValue(config.Host)),
 		fmt.Sprintf("port=%d", config.Port),
-		fmt.Sprintf("dbname=%s", config.Database),
-		fmt.Sprintf("user=%s", config.User),
+		fmt.Sprintf("dbname=%s", quoteDSNValue(config.Database)),
+		fmt.Sprintf("user=%s", quoteDSNValue(config.User)),
 	}
 	// When password is specified
 	if config.Password != nil {
-		configParams = append(configParams, fmt.Sprintf("password=%s", *config.Password))
+		configParams = append(
+			configParams, fmt.Sprintf("password=%s", quoteDSNValue(*config.Password)),
+		)
 	}
 	// When using SSL
 	if config.SSL.Enabled {
@@ -57,7 +77,7 @@ func GetPostgresDialector(config models.PostgresConfig) (gorm.Dialector, error) 
 		}
 		configParams = append(configParams, []string{
 			"sslmode=verify-full",
-			fmt.Sprintf("sslrootcert=%s", *config.SSL.CAFile),
+			fmt.Sprintf("sslrootcert=%s", quoteDSNValue(*config.SSL.CAFile)),
 		}...)
 	}
 	// Build the complete dialectic string

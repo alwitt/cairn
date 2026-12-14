@@ -4,6 +4,7 @@ package test
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/alwitt/goutils"
 	goutilsRedis "github.com/alwitt/goutils/redis"
@@ -29,8 +30,8 @@ type UnitTestCallbackCollector interface {
 		clearANSIFromOutput bool,
 	) (runtime.SystemCallRuntime, error)
 
-	// DefineTaskReceiver called when the maintenance runner needs to define the `tasking` Task
-	// Engine worker's request receiver
+	// DefineTaskReceiver called when the Work Runner needs to define the `tasking` Task Engine
+	// receiver
 	DefineTaskReceiver(
 		parentCtx context.Context,
 		receiverConfig taskingModel.TaskReceiverConfig,
@@ -39,18 +40,19 @@ type UnitTestCallbackCollector interface {
 		onFatalCB taskingModel.OnFatalCB,
 	) (taskEngine.Receiver, error)
 
-	// DefineTaskScheduler called when the maintenance runner needs to define the `tasking` Task
-	// Engine work scheduler
+	// DefineTaskScheduler called when the Work Scheduler needs to define a `tasking` Task Engine
+	// scheduler
 	DefineTaskScheduler(
 		parentCtx context.Context,
 		schedulerConfig taskingModel.TaskSchedulerConfig,
+		instanceIndex int,
 		dbClient taskingDB.Client,
 		redisClient goutilsRedis.Client,
 		onFatalCB taskingModel.OnFatalCB,
 	) (taskEngine.Scheduler, error)
 
-	// DefineTaskClient called when the maintenance trigger needs to define the `tasking` Task
-	// Engine client it submits maintenance requests through
+	// DefineTaskClient called when the Work Client needs to define the `tasking` Task Engine
+	// client it submits work through
 	DefineTaskClient(
 		parentCtx context.Context,
 		clientName string,
@@ -60,9 +62,12 @@ type UnitTestCallbackCollector interface {
 		redisClient goutilsRedis.Client,
 	) (taskEngine.Client, error)
 
-	// DefineIntervalTimer called when the maintenance trigger needs to define the timer its
-	// periodic maintenance requests are submitted on
+	// DefineIntervalTimer called when the Periodic Trigger needs to define one of its timers
 	DefineIntervalTimer(
 		rootCtx context.Context, wg *sync.WaitGroup, logTags log.Fields,
 	) (goutils.IntervalTimer, error)
+
+	// TaskingOnFatal called when a `tasking` engine component reports a fault it can't recover
+	// from
+	TaskingOnFatal(reporter string, err error, timestamp time.Time)
 }

@@ -28,8 +28,7 @@ installUnitTestCredentials stand in for the credentials the entry point installs
 after reading it.
 
 They are not config file keys - `ObjectStoreConfig.Creds` carries no `mapstructure` tag - so no
-amount of viper setting reaches them, and they have to be assigned the same way `main` assigns
-them or the config cannot validate.
+amount of viper setting reaches them. They are assigned the same way `main` assigns them.
 
 	@param config *models.ApplicationConfig - the config to install onto
 */
@@ -162,4 +161,174 @@ func TestInstallDefaultServerConfigValues(t *testing.T) {
 		// The sibling default under the same overridden parent is still there.
 		assert.True(config.API.APIs.MCP.EnableDNSRebindGuard)
 	})
+
+	// Case 5: the `tasking` queue defaults land, including a work queue for maintenance.
+	t.Run("installs the queue defaults", func(t *testing.T) {
+		assert := assert.New(t)
+
+		config := readUnitTestDefaultConfig(t)
+		queues := config.TaskEngine.Queues
+
+		assert.Equal("cairn-task-scheduler", queues.Scheduler.Task.Name)
+		assert.Equal(8, queues.Scheduler.Task.TotalPartitions)
+		assert.Equal(
+			models.TaskEngineQueueParam{
+				Name:  "cairn-maintenance-tasks",
+				Retry: models.TaskEngineRetryParam{InitialDelaySec: 1, MaxRetries: 0},
+			},
+			queues.Runner[models.TaskTypeMaintenance],
+		)
+	})
+}
+
+/*
+TestTaskingQueuesConfig validates the checks on the `tasking` queue settings.
+
+Every process must agree on these, so a bad value is caught when the common config loads rather
+than when a message goes to a queue nothing reads.
+*/
+func TestTaskingQueuesConfig(t *testing.T) {
+	validate := validator.New()
+	assert.Nil(t, models.RegisterWithValidator(validate))
+
+	// Case 1: N is a power of two in [1, 4096].
+	t.Run("checks the partition count", func(t *testing.T) {
+		assert := assert.New(t)
+
+		for _, good := range []int{1, 4096} {
+			config := readUnitTestDefaultConfig(t)
+			config.TaskEngine.Queues.Scheduler.Task.TotalPartitions = good
+			assert.Nil(validate.Struct(&config), "N = %d should be accepted", good)
+		}
+
+		for _, bad := range []int{0, 3, 8192} {
+			config := readUnitTestDefaultConfig(t)
+			config.TaskEngine.Queues.Scheduler.Task.TotalPartitions = bad
+			assert.NotNil(validate.Struct(&config), "N = %d should be rejected", bad)
+		}
+	})
+
+	// Case 2: the work queues are keyed by known task types, and named in the usual charset.
+	t.Run("checks the work queues", func(t *testing.T) {
+		assert := assert.New(t)
+
+		goodRetry := models.TaskEngineRetryParam{InitialDelaySec: 1}
+		for name, runner := range map[string]map[models.TaskTypeENUM]models.TaskEngineQueueParam{
+			"no queues": {},
+			"unknown type": {
+				"unknown": {Name: "unit-test-queue", Retry: goodRetry},
+			},
+			"no queue name": {
+				models.TaskTypeMaintenance: {Retry: goodRetry},
+			},
+			"queue name chars": {
+				models.TaskTypeMaintenance: {Name: "not a name", Retry: goodRetry},
+			},
+		} {
+			config := readUnitTestDefaultConfig(t)
+			config.TaskEngine.Queues.Runner = runner
+			assert.NotNil(validate.Struct(&config), "%s should be rejected", name)
+		}
+	})
+
+	// Case 3: each work queue's retry policy. 0 retries and no limit (-1) are both allowed.
+	t.Run("checks the retry policies", func(t *testing.T) {
+		assert := assert.New(t)
+
+		maxDelay := 60
+		for name, retry := range map[string]models.TaskEngineRetryParam{
+			"no retries":       {InitialDelaySec: 1, MaxRetries: 0},
+			"no retry limit":   {InitialDelaySec: 1, MaxRetries: -1},
+			"with a max delay": {InitialDelaySec: 1, MaxRetries: 3, MaxDelaySec: &maxDelay},
+		} {
+			config := readUnitTestDefaultConfig(t)
+			config.TaskEngine.Queues.Runner[models.TaskTypeMaintenance] = models.TaskEngineQueueParam{
+				Name: "unit-test-queue", Retry: retry,
+			}
+			assert.Nil(validate.Struct(&config), "%s should be accepted", name)
+		}
+
+		zeroDelay := 0
+		for name, retry := range map[string]models.TaskEngineRetryParam{
+			"no retry policy":       {},
+			"initial delay of 0":    {InitialDelaySec: 0, MaxRetries: 1},
+			"retries below -1":      {InitialDelaySec: 1, MaxRetries: -2},
+			"max delay of 0":        {InitialDelaySec: 1, MaxRetries: 1, MaxDelaySec: &zeroDelay},
+			"negative initial wait": {InitialDelaySec: -1, MaxRetries: 1},
+		} {
+			config := readUnitTestDefaultConfig(t)
+			config.TaskEngine.Queues.Runner[models.TaskTypeMaintenance] = models.TaskEngineQueueParam{
+				Name: "unit-test-queue", Retry: retry,
+			}
+			assert.NotNil(validate.Struct(&config), "%s should be rejected", name)
+		}
+	})
+}
+
+// TestTaskEngineRetryParam checks the conversion of a retry policy to `tasking`'s type.
+func TestTaskEngineRetryParam(t *testing.T) {
+	// Case 1: each field lands in the field of the same meaning. The values all differ, so the
+	// case can't pass by mixing them up.
+	t.Run("converts every field", func(t *testing.T) {
+		assert := assert.New(t)
+
+		maxDelaySec := 120
+		retry := models.TaskEngineRetryParam{
+			InitialDelaySec: 5, MaxRetries: 3, MaxDelaySec: &maxDelaySec,
+		}
+
+		converted := retry.TaskingRetryParam()
+		assert.Equal(5, converted.InitialDelaySec)
+		assert.Equal(3, converted.MaxRetries)
+		assert.NotNil(converted.MaxDelaySec)
+		assert.Equal(120, *converted.MaxDelaySec)
+	})
+
+	// Case 2: the result doesn't share the max delay with the config.
+	t.Run("copies the max delay", func(t *testing.T) {
+		assert := assert.New(t)
+
+		maxDelaySec := 120
+		retry := models.TaskEngineRetryParam{
+			InitialDelaySec: 5, MaxRetries: 3, MaxDelaySec: &maxDelaySec,
+		}
+
+		converted := retry.TaskingRetryParam()
+		maxDelaySec = 999
+
+		assert.NotNil(converted.MaxDelaySec)
+		assert.Equal(120, *converted.MaxDelaySec)
+	})
+
+	// Case 3: no max delay stays unset.
+	t.Run("leaves an unset max delay unset", func(t *testing.T) {
+		assert := assert.New(t)
+
+		retry := models.TaskEngineRetryParam{InitialDelaySec: 1, MaxRetries: 0}
+
+		assert.Nil(retry.TaskingRetryParam().MaxDelaySec)
+	})
+}
+
+func TestArtifactKeyConfigPrefixes(t *testing.T) {
+	assert := assert.New(t)
+
+	// Case 0: no base prefix
+	{
+		keys := models.ArtifactKeyConfig{StagingPrefix: "staging", StorePrefix: "store"}
+		assert.Equal("staging", keys.StagingKeyPrefix())
+		assert.Equal("staging/ws-0", keys.WorkspaceStagingKeyPrefix("ws-0"))
+		assert.Equal("store", keys.StoreKeyPrefix())
+	}
+
+	// Case 1: a base prefix goes in front of every key prefix
+	{
+		base := "cairn/dev"
+		keys := models.ArtifactKeyConfig{
+			BasePrefix: &base, StagingPrefix: "staging", StorePrefix: "store",
+		}
+		assert.Equal("cairn/dev/staging", keys.StagingKeyPrefix())
+		assert.Equal("cairn/dev/staging/ws-0", keys.WorkspaceStagingKeyPrefix("ws-0"))
+		assert.Equal("cairn/dev/store", keys.StoreKeyPrefix())
+	}
 }

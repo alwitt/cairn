@@ -12,13 +12,11 @@ import (
 )
 
 /*
-The infrastructure clients every application entry point stands up for itself.
+The infrastructure clients the API server stands up for itself (see BuildNewServer).
 
-Each entry point - see BuildNewServer and BuildNewMaintainer - builds its own instances rather
-than sharing one set, which is what keeps either of them liftable into its own process without
-untangling it from the other. Sharing the construction here is what keeps them consistent: a
-setting that works for one entry point works for the other, and a failure is reported the same
-way from both.
+The worker's maintenance processor builds the same clients with its own copies of these builders,
+in `work/maintenance.go`. Keep the two in step, so a setting that works for one works for the
+other.
 */
 
 /*
@@ -62,6 +60,11 @@ aged past the configured TTL, which is how a rotated credential is picked up wit
 	@returns the new object store client manager
 */
 func buildS3ClientManager(config models.ObjectStoreConfig) (goutils.S3ClientManager, error) {
+	// The config doesn't check the credentials, and neither does goutils.
+	if config.Creds.AccessKey == "" || config.Creds.SecretAccessKey == "" {
+		return nil, models.NewBootStrapError("Object store credentials are required", nil, true)
+	}
+
 	s3Manager, err := goutils.NewS3ClientManager(config.ToStandard(), config.ClientTTL())
 	if err != nil {
 		return nil, models.NewBootStrapError("Failed to prepare S3 client manager", err, true)

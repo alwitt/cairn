@@ -26,6 +26,10 @@ const (
 
 // Operator maintenance task operations runner
 type Operator interface {
+	// TaskExecutionProcessor the Task Engine runs one maintenance iteration through
+	// ProcessTaskExecution
+	taskingModel.TaskExecutionProcessor
+
 	/*
 		PerformMaintenance run one iteration of the system maintenance loop (see DESIGN
 		§8.3.2).
@@ -37,11 +41,11 @@ type Operator interface {
 		the volume sweep needs no object store, so a fault in one external system does not
 		withhold the work that does not depend on it.
 
-		A NIL RETURN DOES NOT MEAN EVERY SWEEP SUCCEEDED. The return is the loop's halt
-		signal, not a result: it is non-nil only when continuing to loop would be the wrong
-		thing to do. A failure of cairn's own database is that case and nothing else is - a
-		loop spinning against a broken or inconsistent database is far more dangerous than a
-		halted one, which the orchestration system restarts loudly. Everything else - an
+		A NIL RETURN DOES NOT MEAN EVERY SWEEP SUCCEEDED. The return is the iteration's halt
+		signal, not a result: it is non-nil only when going on would be the wrong thing to do.
+		A failure of cairn's own database is that case and nothing else is - an iteration that
+		keeps going against a broken or inconsistent database is far more dangerous than one
+		that stops. The rest of its sweeps are skipped. Everything else - an
 		unreachable object store, a docker daemon that went away - is logged in full and left
 		for the next iteration to re-derive, because every decision here is taken from durable
 		state rather than from anything this iteration remembers.
@@ -219,12 +223,6 @@ func (o *operatorImpl) reportSweepFailure(ctx context.Context, sweep string, err
 	return errors.As(err, &sqlErr)
 }
 
-// taskingWrapper a basic wrapper around the Operator which can be handed over to the
-// tasking Task Engine for processing maintenance tasks
-type taskingWrapper struct {
-	core Operator
-}
-
 /*
 ProcessTaskExecution process a task specific to this processor
 
@@ -242,18 +240,17 @@ not a claim that maintenance cannot be retried - it follows from what `PerformMa
 Everything a later attempt could plausibly get past is already absorbed there and logged: an
 unreachable object store, a docker daemon that went away. What reaches here is a failure of
 cairn's own database, which is the one fault the loop is not meant to spin against (see DESIGN
-§8.3.2). Note this is a weaker remedy than the halt that section describes - the failure is
-recorded against the task rather than taking the process down, and the next scheduled iteration
-still fires, re-deriving the whole sweep from durable state.
+§8.3.2). The failure is recorded against the task, and the next scheduled iteration still fires,
+re-deriving the whole sweep from durable state.
 
 	@param ctx context.Context - execution context
 	@param taskEntry Task - task entry
 	@param executeEntry TaskExecution - task execution instance
 */
-func (t taskingWrapper) ProcessTaskExecution(
+func (o *operatorImpl) ProcessTaskExecution(
 	ctx context.Context, taskEntry taskingModel.Task, executeEntry taskingModel.TaskExecution,
 ) error {
-	if err := t.core.PerformMaintenance(ctx, time.Now().UTC()); err != nil {
+	if err := o.PerformMaintenance(ctx, time.Now().UTC()); err != nil {
 		return taskingModel.NewNonRecoverableError(
 			fmt.Sprintf(
 				"maintenance iteration failed during task %s execution %s",

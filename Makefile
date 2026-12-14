@@ -69,7 +69,7 @@ dev-tasking-migrate: ## Test apply database migration to tasking DEV Postgres us
 	  --rm \
 	  -it \
 	  --network=cairn-dev \
-	  alwitt/tasking-migration:0.2.0-rc1 \
+	  alwitt/tasking-migration:0.3.0 \
 	  migrate apply \
 	  --env gorm \
 	  --url "postgres://tasking:tasking@cairn-tasking-postgres:5432/postgres?search_path=public&sslmode=disable"
@@ -78,9 +78,10 @@ dev-tasking-migrate: ## Test apply database migration to tasking DEV Postgres us
 api: build ## Start local development API server
 	. .env && ./cairn server -c demo/server_config.yml
 
-.PHONY: mtn
-mtn: build ## Start local development maintenance loop
-	. .env && ./cairn mtn -c demo/server_config.yml
+.PHONY: worker
+worker: build ## Start local development worker
+	. .env && ./cairn worker -c demo/server_config.yml -w demo/work_config.yml \
+	  --worker-name cairn-local-dev-worker
 
 .prepare: ## Prepare the project for local development
 	@pip3 install pre-commit
