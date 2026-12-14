@@ -2,6 +2,7 @@ package artifact_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -762,5 +763,106 @@ func TestOperatorUploadDoesNotLeakURL(t *testing.T) {
 			strings.Contains(err.Error(), "[REDACTED]"),
 			"the redaction should be visible, not silently dropped",
 		)
+	})
+}
+
+// TestOperatorUploadSidecarResults validates how the upload path reads sidecar results that
+// don't add up: a result of the wrong shape, a verdict that disagrees with its exit code, and
+// a rejection with no reason.
+func TestOperatorUploadSidecarResults(t *testing.T) {
+	log.SetLevel(log.DebugLevel)
+	utCtx := context.Background()
+
+	source := models.WorkspaceMountPath + "/build/report.json"
+
+	// assertFailsWith verify an error is an ArtifactOperatorError with the given text in it
+	assertFailsWith := func(assert *assert.Assertions, err error, text string) {
+		assert.NotNil(err)
+		var operatorErr models.ArtifactOperatorError
+		assert.True(errors.As(err, &operatorErr), "expected ArtifactOperatorError, got %T", err)
+		assert.Contains(err.Error(), text)
+	}
+
+	t.Run("a stat result of the wrong shape", func(t *testing.T) {
+		assert := assert.New(t)
+
+		operator, mocks := newUnitTestOperator(t)
+		workspace := sampleWorkspace("unit-test-workspace")
+
+		expectNameIsFree(mocks, workspace, "unit-test-artifact")
+		expectSidecarSequence(
+			t, mocks, sidecarRun{output: sidecarOutput(map[string]any{"valid": "yes"})},
+		)
+
+		_, err := operator.UploadArtifact(
+			utCtx, workspace, source, "unit-test-artifact", nil, nil,
+		)
+
+		assertFailsWith(assert, err, "failed to parse the stat sidecar's result line")
+		mocks.manager.AssertNotCalled(t, "GetArtifactStagingPutURL")
+	})
+
+	t.Run("a valid stat verdict with a non-zero exit", func(t *testing.T) {
+		assert := assert.New(t)
+
+		operator, mocks := newUnitTestOperator(t)
+		workspace := sampleWorkspace("unit-test-workspace")
+
+		expectNameIsFree(mocks, workspace, "unit-test-artifact")
+		expectSidecarSequence(
+			t, mocks, sidecarRun{output: validStatOutput(source), exitCode: 1},
+		)
+
+		_, err := operator.UploadArtifact(
+			utCtx, workspace, source, "unit-test-artifact", nil, nil,
+		)
+
+		assertFailsWith(assert, err, "reported a valid source but exited 1")
+		mocks.manager.AssertNotCalled(t, "GetArtifactStagingPutURL")
+	})
+
+	t.Run("a stat rejection with no reason", func(t *testing.T) {
+		assert := assert.New(t)
+
+		operator, mocks := newUnitTestOperator(t)
+		workspace := sampleWorkspace("unit-test-workspace")
+
+		expectNameIsFree(mocks, workspace, "unit-test-artifact")
+		expectSidecarSequence(t, mocks, sidecarRun{
+			output: sidecarOutput(map[string]any{
+				"resolved_path": nil, "valid": false, "size": 0, "sha256_b64": "",
+			}),
+			exitCode: 1,
+		})
+
+		_, err := operator.UploadArtifact(
+			utCtx, workspace, source, "unit-test-artifact", nil, nil,
+		)
+
+		assertOperatorBadInputError(assert, err)
+		assert.Contains(err.Error(), "rejected the source file without a reason")
+		mocks.manager.AssertNotCalled(t, "GetArtifactStagingPutURL")
+	})
+
+	t.Run("an upload result of the wrong shape", func(t *testing.T) {
+		assert := assert.New(t)
+
+		operator, mocks := newUnitTestOperator(t)
+		workspace := sampleWorkspace("unit-test-workspace")
+
+		expectNameIsFree(mocks, workspace, "unit-test-artifact")
+		expectSidecarSequence(
+			t, mocks,
+			sidecarRun{output: validStatOutput(source)},
+			sidecarRun{output: sidecarOutput(map[string]any{"ok": "yes"})},
+		)
+		expectStagingMint(mocks, stagingBundle(workspace))
+
+		_, err := operator.UploadArtifact(
+			utCtx, workspace, source, "unit-test-artifact", nil, nil,
+		)
+
+		assertFailsWith(assert, err, "failed to parse the upload sidecar's result line")
+		mocks.manager.AssertNotCalled(t, "RegisterNewArtifact")
 	})
 }

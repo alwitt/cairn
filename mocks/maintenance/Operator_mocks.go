@@ -8,6 +8,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/alwitt/tasking/models"
 	mock "github.com/stretchr/testify/mock"
 )
 
@@ -91,6 +92,69 @@ func (_c *Operator_PerformMaintenance_Call) Return(err error) *Operator_PerformM
 }
 
 func (_c *Operator_PerformMaintenance_Call) RunAndReturn(run func(ctx context.Context, timestamp time.Time) error) *Operator_PerformMaintenance_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ProcessTaskExecution provides a mock function for the type Operator
+func (_mock *Operator) ProcessTaskExecution(ctx context.Context, taskEntry models.Task, executeEntry models.TaskExecution) error {
+	ret := _mock.Called(ctx, taskEntry, executeEntry)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ProcessTaskExecution")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Task, models.TaskExecution) error); ok {
+		r0 = returnFunc(ctx, taskEntry, executeEntry)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// Operator_ProcessTaskExecution_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ProcessTaskExecution'
+type Operator_ProcessTaskExecution_Call struct {
+	*mock.Call
+}
+
+// ProcessTaskExecution is a helper method to define mock.On call
+//   - ctx context.Context
+//   - taskEntry models.Task
+//   - executeEntry models.TaskExecution
+func (_e *Operator_Expecter) ProcessTaskExecution(ctx interface{}, taskEntry interface{}, executeEntry interface{}) *Operator_ProcessTaskExecution_Call {
+	return &Operator_ProcessTaskExecution_Call{Call: _e.mock.On("ProcessTaskExecution", ctx, taskEntry, executeEntry)}
+}
+
+func (_c *Operator_ProcessTaskExecution_Call) Run(run func(ctx context.Context, taskEntry models.Task, executeEntry models.TaskExecution)) *Operator_ProcessTaskExecution_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 models.Task
+		if args[1] != nil {
+			arg1 = args[1].(models.Task)
+		}
+		var arg2 models.TaskExecution
+		if args[2] != nil {
+			arg2 = args[2].(models.TaskExecution)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *Operator_ProcessTaskExecution_Call) Return(err error) *Operator_ProcessTaskExecution_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *Operator_ProcessTaskExecution_Call) RunAndReturn(run func(ctx context.Context, taskEntry models.Task, executeEntry models.TaskExecution) error) *Operator_ProcessTaskExecution_Call {
 	_c.Call.Return(run)
 	return _c
 }

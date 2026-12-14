@@ -8,6 +8,7 @@ import (
 	"github.com/alwitt/goutils"
 	goutilsRedis "github.com/alwitt/goutils/redis"
 	"github.com/alwitt/goutils/runtime"
+	taskingModel "github.com/alwitt/tasking/models"
 	"github.com/spf13/viper"
 )
 
@@ -225,8 +226,9 @@ type ObjectStoreConfig struct {
 	Region *string `mapstructure:"region,omitempty" json:"region,omitempty" validate:"omitempty"`
 	// UseTLS whether to TLS when connecting
 	UseTLS bool `mapstructure:"useTLS" json:"useTLS"`
-	// Creds object store credentials
-	Creds goutils.S3Credentials `validate:"required"`
+	// Creds object store credentials. Not checked with the config: a worker that doesn't run
+	// maintenance has none. They are checked where the object store client is built.
+	Creds goutils.S3Credentials `validate:"-"`
 }
 
 // ClientTTL convert `ClientTTLSec` to time.Duration
@@ -437,53 +439,103 @@ type ArtifactManagerConfig struct {
 // ======================================================================================
 // Task Engine Config
 
-/*
-TaskEngineConfig `tasking` Task Engine config.
+// SchedulerQueueConfig one engine scheduler's IPC queue.
+type SchedulerQueueConfig struct {
+	// Name the base queue name. Partition p reads the queue `<Name>-p<p>`.
+	Name string `mapstructure:"name" json:"name" validate:"required,valid_name"`
 
-Process wide rather than per feature. One scheduler and one worker serve the whole deployment,
-and every task the process ever runs is routed by them, so these settings belong to no single
-consumer of the engine - maintenance is merely the first.
+	// TotalPartitions N, how many partitions the scheduler's slots are divided among. It must be
+	// a power of two in [1, 4096].
+	TotalPartitions int `mapstructure:"totalPartitions" json:"totalPartitions" validate:"required,partition_count"`
+}
+
+/*
+TaskEngineRetryParam the retry policy of one task type.
+
+The keys match `tasking`'s RetryParam. The delay grows with each retry, from InitialDelaySec up to
+MaxDelaySec.
+*/
+type TaskEngineRetryParam struct {
+	// InitialDelaySec number of seconds before the first retry
+	InitialDelaySec int `mapstructure:"initDelaySec" json:"initDelaySec" validate:"required,gte=1"`
+
+	// MaxRetries how many times a failed task is retried. 0 means never, and -1 means no limit.
+	MaxRetries int `mapstructure:"maxRetries" json:"maxRetries" validate:"gte=-1"`
+
+	// MaxDelaySec the longest delay between retries, in seconds. Optional.
+	MaxDelaySec *int `mapstructure:"maxDelaySec,omitempty" json:"maxDelaySec,omitempty" validate:"omitempty,gte=1"`
+}
+
+/*
+TaskingRetryParam convert the retry policy to `tasking`'s type.
+
+MaxDelaySec is copied to a new value, so the `tasking` config doesn't share memory with cairn's.
+
+	@returns the same policy, as `tasking`'s type
+*/
+func (p TaskEngineRetryParam) TaskingRetryParam() taskingModel.RetryParam {
+	converted := taskingModel.RetryParam{
+		InitialDelaySec: p.InitialDelaySec,
+		MaxRetries:      p.MaxRetries,
+	}
+	if p.MaxDelaySec != nil {
+		maxDelaySec := *p.MaxDelaySec
+		converted.MaxDelaySec = &maxDelaySec
+	}
+	return converted
+}
+
+// TaskEngineQueueParam the Task Engine work queue of one task type, and the type's retry policy.
+type TaskEngineQueueParam struct {
+	// Name the work queue name
+	Name string `mapstructure:"name" json:"name" validate:"required,valid_name"`
+
+	// Retry the retry policy of the task type
+	Retry TaskEngineRetryParam `mapstructure:"retry" json:"retry" validate:"required"`
+}
+
+// SchedulerQueuesConfig the IPC queue of each engine scheduler.
+type SchedulerQueuesConfig struct {
+	// Task the Task Engine scheduler's queue
+	Task SchedulerQueueConfig `mapstructure:"task" json:"task" validate:"required"`
+}
+
+/*
+TaskingQueuesConfig the `tasking` queues of the deployment.
+
+Every process that uses the Task Engine must use the same queues and the same N: workers, and the
+API server once it submits work. A process with a different N sends messages to partition queues
+that nothing reads.
+*/
+type TaskingQueuesConfig struct {
+	// Scheduler the queue of each engine scheduler
+	Scheduler SchedulerQueuesConfig `mapstructure:"scheduler" json:"scheduler" validate:"required"`
+
+	// Runner the Task Engine work queue and retry policy of each task type, keyed by task type.
+	//
+	// Every scheduler routes every type listed here, so a type missing from this map is never
+	// dispatched. A task client uses the retry policy when a submission names none.
+	Runner map[TaskTypeENUM]TaskEngineQueueParam `mapstructure:"runner" json:"runner" validate:"required,gt=0,dive,keys,task_type,endkeys"`
+}
+
+/*
+TaskEngineConfig `tasking` Task Engine config: the queues every process that uses the engine must
+agree on.
+
+The other engine settings belong to one worker. They are in the work config, or on the worker's
+flags.
 */
 type TaskEngineConfig struct {
-	// WorkerName identity of this process's Task Engine worker.
-	//
-	// Load bearing across restarts, not a label. A worker claims execution instances under this
-	// name, and on startup reclaims the instances the same name owned before - which is how work
-	// interrupted by a restart is picked back up. So it must be UNIQUE PER REPLICA and STABLE
-	// ACROSS THAT REPLICA'S RESTARTS. Two replicas sharing one name reclaim each other's
-	// in-flight work; a name that changes every boot strands whatever the previous boot held.
-	WorkerName string `mapstructure:"workerName" json:"workerName" validate:"required,valid_name"`
-
-	// SchedulerQueue the IPC queue the Task Engine scheduler listens on. Every component in the
-	// deployment - worker, scheduler, and any client submitting work - must name the same queue,
-	// or a submission is posted where nothing is reading.
-	SchedulerQueue string `mapstructure:"schedulerQueue" json:"schedulerQueue" validate:"required,valid_name"`
-
-	// TaskQueue the task execution queue this process's worker serves, and the queue the
-	// scheduler dispatches this deployment's tasks to.
-	TaskQueue string `mapstructure:"taskQueue" json:"taskQueue" validate:"required,valid_name"`
-
-	// SchedulerMaintenanceIntSec number of seconds between the scheduler's own maintenance
-	// sweeps - the engine's internal backstop for timed out and stalled executions, unrelated to
-	// cairn's maintenance loop.
-	//
-	// The floor mirrors what `tasking` itself enforces, so a value it would refuse is reported
-	// here against this field's name rather than from inside the library constructor.
-	SchedulerMaintenanceIntSec int `mapstructure:"schedulerMaintenanceIntSec" json:"schedulerMaintenanceIntSec" validate:"required,gte=10"`
-
-	// CancellationGraceIntSecs how long an execution instance may sit CANCELLING, in seconds,
-	// before the scheduler settles it CANCELLED whether or not its worker ever answered.
-	TaskCancellationGraceIntSecs int `mapstructure:"cancellationGraceIntSecs" json:"cancellationGraceIntSecs" validate:"required,gte=10"`
+	// Queues the `tasking` queues every process that uses the Task Engine must agree on
+	Queues TaskingQueuesConfig `mapstructure:"queues" json:"queues" validate:"required"`
 }
 
 // ======================================================================================
 // Maintenance Config
 
-// MaintenanceConfig maintenance system config
+// MaintenanceConfig maintenance system config. How often a sweep runs, and how long its finished
+// tasks are kept, are in the work config.
 type MaintenanceConfig struct {
-	// MaintenanceSweepIntSec number of seconds between maintenance sweep
-	MaintenanceSweepIntSec int `mapstructure:"sweepIntSec" json:"sweepIntSec" validate:"required,gt=0"`
-
 	// OrphanedObjectAgeOutSec number of seconds after which an orphaned object will be deleted from
 	// the object store
 	OrphanedObjectAgeOutSec int `mapstructure:"objAgeOutSec" json:"objAgeOutSec" validate:"required,gt=0"`
@@ -494,20 +546,6 @@ type MaintenanceConfig struct {
 	// The age counts from when the storage object was written, not from when its last version
 	// went: an entry never changes after it is written, so there is no later time to count from.
 	UnreferencedStorageObjectAgeOutSec int `mapstructure:"unreferencedObjAgeOutSec" json:"unreferencedObjAgeOutSec" validate:"required,gt=0"`
-
-	// TerminalTaskAgeOutSec number of seconds a finished maintenance task is kept before it is
-	// deleted from the Task Engine's database.
-	//
-	// Every sweep leaves a task entry behind, so without this the engine's database grows for
-	// the life of the deployment. What the window buys is the record itself: an operator looking
-	// into why a sweep did not do what they expected has this long to find the task, its failure,
-	// and its execution history before it is cleared.
-	TerminalTaskAgeOutSec int `mapstructure:"taskAgeOutSec" json:"taskAgeOutSec" validate:"required,gt=0"`
-}
-
-// MaintenanceSweepInt convert MaintenanceSweepIntSec to time.Duration
-func (c MaintenanceConfig) MaintenanceSweepInt() time.Duration {
-	return time.Second * time.Duration(c.MaintenanceSweepIntSec)
 }
 
 // OrphanedObjectAgeOut convert OrphanedObjectAgeOutSec to time.Duration
@@ -518,11 +556,6 @@ func (c MaintenanceConfig) OrphanedObjectAgeOut() time.Duration {
 // UnreferencedStorageObjectAgeOut convert UnreferencedStorageObjectAgeOutSec to time.Duration
 func (c MaintenanceConfig) UnreferencedStorageObjectAgeOut() time.Duration {
 	return time.Second * time.Duration(c.UnreferencedStorageObjectAgeOutSec)
-}
-
-// TerminalTaskAgeOut convert TerminalTaskAgeOutSec to time.Duration
-func (c MaintenanceConfig) TerminalTaskAgeOut() time.Duration {
-	return time.Second * time.Duration(c.TerminalTaskAgeOutSec)
 }
 
 // ======================================================================================
@@ -707,27 +740,22 @@ func InstallDefaultServerConfigValues() {
 
 	// Default Task Engine config
 	//
-	// The worker name defaults to a single-instance answer, which is what a development stack
-	// and a one-replica deployment both are. A deployment that scales past one replica has to
-	// override it per replica - see TaskEngineConfig.WorkerName for why sharing one is unsafe.
-	viper.SetDefault("tasking.workerName", "cairn-worker")
-	viper.SetDefault("tasking.schedulerQueue", "cairn-task-scheduler")
-	viper.SetDefault("tasking.taskQueue", "cairn-tasks")
-	// The engine's own backstop sweep. Frequent enough that a timed out execution is noticed
-	// promptly, and far below the maintenance sweep interval below, which it is unrelated to.
-	viper.SetDefault("tasking.schedulerMaintenanceIntSec", 30)
-	viper.SetDefault("tasking.cancellationGraceIntSecs", 60)
+	// Eight partitions lets up to eight scheduler instances share the work, and costs a single
+	// instance only eight goroutines and eight Redis readers.
+	viper.SetDefault("tasking.queues.scheduler.task.name", "cairn-task-scheduler")
+	viper.SetDefault("tasking.queues.scheduler.task.totalPartitions", 8)
+	viper.SetDefault("tasking.queues.runner.maintenance.name", "cairn-maintenance-tasks")
+	// A failed sweep is not retried. Each sweep is level-triggered, so the next period's sweep
+	// does the same work from fresh state.
+	viper.SetDefault("tasking.queues.runner.maintenance.retry.initDelaySec", 1)
+	viper.SetDefault("tasking.queues.runner.maintenance.retry.maxRetries", 0)
 
 	// Default maintenance config
-	viper.SetDefault("maintenance.sweepIntSec", 300)
+	//
 	// The grace window has to comfortably exceed the longest in-flight upload, or a sweep would
 	// flag the staging object of a transfer that is still running (DESIGN §8.2.1).
 	viper.SetDefault("maintenance.objAgeOutSec", 3600)
 	// A day. Content written today and dropped today, by a delete or a version limit, stays
 	// until tomorrow's sweeps.
 	viper.SetDefault("maintenance.unreferencedObjAgeOutSec", 86400)
-	// A day of maintenance history, which is long enough for an operator to look into yesterday's
-	// sweep and short enough that the Task Engine's table stays in the hundreds of rows at the
-	// cadence above.
-	viper.SetDefault("maintenance.taskAgeOutSec", 86400)
 }

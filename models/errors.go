@@ -157,6 +157,110 @@ func NewMaintenanceError(message string, core error, getCallStack bool) Maintena
 }
 
 // ======================================================================================
+// Work Errors
+
+// WorkSchedulerError a failure in the Work Scheduler: building its `tasking` engine schedulers.
+type WorkSchedulerError struct{ goutils.BaseError }
+
+var _ error = *new(WorkSchedulerError)
+
+// NewWorkSchedulerError build a WorkSchedulerError, optionally capturing the call stack.
+func NewWorkSchedulerError(message string, core error, getCallStack bool) WorkSchedulerError {
+	base := goutils.BaseError{Name: "WorkSchedulerError", Message: message, Core: core}
+	if getCallStack {
+		base.Stack = goutils.GetCallStack(1)
+	}
+	return WorkSchedulerError{BaseError: base}
+}
+
+// WorkRunnerError a failure in the Work Runner: building its `tasking` receiver.
+type WorkRunnerError struct{ goutils.BaseError }
+
+var _ error = *new(WorkRunnerError)
+
+// NewWorkRunnerError build a WorkRunnerError, optionally capturing the call stack.
+func NewWorkRunnerError(message string, core error, getCallStack bool) WorkRunnerError {
+	base := goutils.BaseError{Name: "WorkRunnerError", Message: message, Core: core}
+	if getCallStack {
+		base.Stack = goutils.GetCallStack(1)
+	}
+	return WorkRunnerError{BaseError: base}
+}
+
+// WorkClientError a failure in the Work Client: building its `tasking` client, or submitting or
+// deleting tasks.
+type WorkClientError struct{ goutils.BaseError }
+
+var _ error = *new(WorkClientError)
+
+// NewWorkClientError build a WorkClientError, optionally capturing the call stack.
+func NewWorkClientError(message string, core error, getCallStack bool) WorkClientError {
+	base := goutils.BaseError{Name: "WorkClientError", Message: message, Core: core}
+	if getCallStack {
+		base.Stack = goutils.GetCallStack(1)
+	}
+	return WorkClientError{BaseError: base}
+}
+
+// WorkTriggerError a failure in the Periodic Trigger: building, starting or stopping its timers.
+type WorkTriggerError struct{ goutils.BaseError }
+
+var _ error = *new(WorkTriggerError)
+
+// NewWorkTriggerError build a WorkTriggerError, optionally capturing the call stack.
+func NewWorkTriggerError(message string, core error, getCallStack bool) WorkTriggerError {
+	base := goutils.BaseError{Name: "WorkTriggerError", Message: message, Core: core}
+	if getCallStack {
+		base.Stack = goutils.GetCallStack(1)
+	}
+	return WorkTriggerError{BaseError: base}
+}
+
+// WorkOperatorError a failure in the Work Operator: building, starting or stopping a worker's
+// parts.
+type WorkOperatorError struct{ goutils.BaseError }
+
+var _ error = *new(WorkOperatorError)
+
+// NewWorkOperatorError build a WorkOperatorError, optionally capturing the call stack.
+func NewWorkOperatorError(message string, core error, getCallStack bool) WorkOperatorError {
+	base := goutils.BaseError{Name: "WorkOperatorError", Message: message, Core: core}
+	if getCallStack {
+		base.Stack = goutils.GetCallStack(1)
+	}
+	return WorkOperatorError{BaseError: base}
+}
+
+// WorkSetupError a failure building the parts a worker runs on, such as a database client or a
+// task type's processor.
+type WorkSetupError struct{ goutils.BaseError }
+
+var _ error = *new(WorkSetupError)
+
+// NewWorkSetupError build a WorkSetupError, optionally capturing the call stack.
+func NewWorkSetupError(message string, core error, getCallStack bool) WorkSetupError {
+	base := goutils.BaseError{Name: "WorkSetupError", Message: message, Core: core}
+	if getCallStack {
+		base.Stack = goutils.GetCallStack(1)
+	}
+	return WorkSetupError{BaseError: base}
+}
+
+// WorkCleanupError a failure releasing a part a worker ran on, such as a task type's processor.
+type WorkCleanupError struct{ goutils.BaseError }
+
+var _ error = *new(WorkCleanupError)
+
+// NewWorkCleanupError build a WorkCleanupError, optionally capturing the call stack.
+func NewWorkCleanupError(message string, core error, getCallStack bool) WorkCleanupError {
+	base := goutils.BaseError{Name: "WorkCleanupError", Message: message, Core: core}
+	if getCallStack {
+		base.Stack = goutils.GetCallStack(1)
+	}
+	return WorkCleanupError{BaseError: base}
+}
+
+// ======================================================================================
 // Application Lifecycle Errors
 
 // BootStrapError application boot strap error

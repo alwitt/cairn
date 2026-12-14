@@ -8,6 +8,7 @@ import (
 	"regexp"
 
 	"github.com/alwitt/goutils"
+	taskingModel "github.com/alwitt/tasking/models"
 	"github.com/go-playground/validator/v10"
 )
 
@@ -42,6 +43,18 @@ func RegisterWithValidator(v *validator.Validate) error {
 		return err
 	}
 
+	if err := goutils.RegisterENUMInValidator(
+		v, "task_type", goutils.ValidateStringENUM[TaskTypeENUM](),
+	); err != nil {
+		return err
+	}
+
+	if err := v.RegisterValidation(
+		"partition_count", validatePartitionCount,
+	); err != nil {
+		return err
+	}
+
 	if err := v.RegisterValidation(
 		"valid_name", validateNameType,
 	); err != nil {
@@ -64,6 +77,17 @@ func validateNameType(fl validator.FieldLevel) bool {
 		return false
 	}
 	return validNameREGEX.MatchString(fl.Field().String())
+}
+
+// validatePartitionCount passes an int that is a usable `tasking` partition count N: a power of
+// two in [1, 4096]. It uses `tasking`'s own rule, and the same tag name `tasking` uses.
+func validatePartitionCount(fl validator.FieldLevel) bool {
+	switch fl.Field().Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return taskingModel.IsValidPartitionCount(int(fl.Field().Int()))
+	default:
+		return false
+	}
 }
 
 // validateSHA256B64 passes a string holding a SHA-256 digest in standard base64: it must decode

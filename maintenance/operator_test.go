@@ -437,12 +437,11 @@ func TestPerformMaintenance(t *testing.T) {
 }
 
 /*
-TestProcessTaskExecution validates the adapter that lets the Task Engine drive a maintenance
-iteration.
+TestProcessTaskExecution checks how the operator runs as the Task Engine's processor.
 
-It is a thin thing, but both halves of it are load bearing: where the iteration's timestamp comes
-from, and how a failure is dispositioned. Getting either wrong produces no error and no log - just
-a maintenance loop that reclaims nothing, or one that retries a broken database in a tight cycle.
+Two things matter, and getting either wrong gives no error and no log. The iteration's timestamp
+must be taken when it runs. And a failure must not be retried, or a broken database is retried in
+a tight cycle.
 */
 func TestProcessTaskExecution(t *testing.T) {
 	utCtx := context.Background()
@@ -451,7 +450,7 @@ func TestProcessTaskExecution(t *testing.T) {
 	// instance is in by the time a worker picks it up.
 	staleTask := taskingModel.Task{
 		ID:        "01JQTASK",
-		TaskName:  maintenance.MaintenanceTaskName,
+		TaskName:  "perform-maintenance",
 		CreatedAt: time.Date(2021, time.March, 4, 5, 6, 7, 0, time.UTC),
 	}
 	execution := taskingModel.TaskExecution{
@@ -460,46 +459,54 @@ func TestProcessTaskExecution(t *testing.T) {
 		CreatedAt: staleTask.CreatedAt,
 	}
 
-	// Case 1: a successful iteration reports success, and the instant it is judged at is derived
-	// here rather than carried on the task. Every sweep's grace window is measured back from it,
-	// so a stamp fixed at submission would have a long-queued instance reclaiming against a
-	// cutoff that had gone stale - and would do so silently.
+	// Case 1: a successful iteration runs every sweep and reports success. The instant it is
+	// judged at is taken when it runs, not from the task. Every grace window is measured back from
+	// it, so a stamp from submission would have a long-queued instance reclaim against a stale
+	// cutoff.
 	t.Run("runs an iteration at the current instant", func(t *testing.T) {
 		assert := assert.New(t)
 
-		processor, operator := newUnitTestTaskProcessor(t)
+		operator, manager := newUnitTestOperator(t)
 
 		before := time.Now().UTC()
 		var observed time.Time
-		operator.EXPECT().
-			PerformMaintenance(mock.Anything, mock.Anything).
-			RunAndReturn(func(_ context.Context, timestamp time.Time) error {
-				observed = timestamp
-				return nil
-			}).
+		expectVolumeSweep(manager, maintenance.VolumeStateSyncReport{}, nil)
+		manager.EXPECT().
+			DeleteOrphanedStagingObjects(mock.Anything, mock.Anything).
+			RunAndReturn(
+				func(_ context.Context, timestamp time.Time) (maintenance.StagingReapReport, error) {
+					observed = timestamp
+					return maintenance.StagingReapReport{}, nil
+				},
+			).
+			Once()
+		manager.EXPECT().
+			DeleteUnreferencedStorageObjects(mock.Anything, mock.Anything).
+			Return(maintenance.UnreferencedObjectReapReport{}, nil).
+			Once()
+		manager.EXPECT().
+			ReconcileStorageObjects(mock.Anything, mock.Anything).
+			Return(maintenance.StorageReconcileReport{}, nil).
 			Once()
 
-		assert.Nil(processor.ProcessTaskExecution(utCtx, staleTask, execution))
+		assert.Nil(operator.ProcessTaskExecution(utCtx, staleTask, execution))
 
 		assert.False(observed.Before(before), "the iteration must be judged at the current instant")
 		assert.NotEqual(staleTask.CreatedAt, observed, "the task's own timestamp must not be reused")
 	})
 
-	// Case 2: a failure is dispositioned non-retryable. What reaches here is a failure of cairn's
-	// own database - `PerformMaintenance` absorbs everything else - and retrying that against the
-	// same database within the same window achieves nothing the next iteration would not.
+	// Case 2: a failure is not retried. Only a failure of cairn's own database stops an
+	// iteration, and retrying against the same database right away achieves nothing the next
+	// iteration would not. No later sweep is arranged, so reaching one fails the case.
 	t.Run("reports a failure as non-recoverable", func(t *testing.T) {
 		assert := assert.New(t)
 
-		processor, operator := newUnitTestTaskProcessor(t)
+		operator, manager := newUnitTestOperator(t)
 
 		failure := databaseFailure()
-		operator.EXPECT().
-			PerformMaintenance(mock.Anything, mock.Anything).
-			Return(failure).
-			Once()
+		expectVolumeSweep(manager, maintenance.VolumeStateSyncReport{}, failure)
 
-		err := processor.ProcessTaskExecution(utCtx, staleTask, execution)
+		err := operator.ProcessTaskExecution(utCtx, staleTask, execution)
 		assert.NotNil(err)
 
 		var nonRecoverable taskingModel.NonRecoverableError
@@ -508,8 +515,8 @@ func TestProcessTaskExecution(t *testing.T) {
 			"expected NonRecoverableError, got %T: %v", err, err,
 		)
 
-		// The disposition must not cost the diagnosis: an operator reading the recorded failure
-		// still needs to see which database call went wrong.
+		// An operator reading the recorded failure still needs to see which database call went
+		// wrong.
 		var sqlErr goutils.SQLError
 		assert.True(errors.As(err, &sqlErr), "the underlying cause must survive the wrapping")
 		assert.Contains(err.Error(), failure.Error())

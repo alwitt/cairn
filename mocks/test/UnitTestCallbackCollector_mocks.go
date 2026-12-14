@@ -7,6 +7,7 @@ package mocktest
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/alwitt/goutils"
 	"github.com/alwitt/goutils/redis"
@@ -384,8 +385,8 @@ func (_c *UnitTestCallbackCollector_DefineTaskReceiver_Call) RunAndReturn(run fu
 }
 
 // DefineTaskScheduler provides a mock function for the type UnitTestCallbackCollector
-func (_mock *UnitTestCallbackCollector) DefineTaskScheduler(parentCtx context.Context, schedulerConfig models.TaskSchedulerConfig, dbClient db.Client, redisClient redis.Client, onFatalCB models.OnFatalCB) (task.Scheduler, error) {
-	ret := _mock.Called(parentCtx, schedulerConfig, dbClient, redisClient, onFatalCB)
+func (_mock *UnitTestCallbackCollector) DefineTaskScheduler(parentCtx context.Context, schedulerConfig models.TaskSchedulerConfig, instanceIndex int, dbClient db.Client, redisClient redis.Client, onFatalCB models.OnFatalCB) (task.Scheduler, error) {
+	ret := _mock.Called(parentCtx, schedulerConfig, instanceIndex, dbClient, redisClient, onFatalCB)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DefineTaskScheduler")
@@ -393,18 +394,18 @@ func (_mock *UnitTestCallbackCollector) DefineTaskScheduler(parentCtx context.Co
 
 	var r0 task.Scheduler
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.TaskSchedulerConfig, db.Client, redis.Client, models.OnFatalCB) (task.Scheduler, error)); ok {
-		return returnFunc(parentCtx, schedulerConfig, dbClient, redisClient, onFatalCB)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.TaskSchedulerConfig, int, db.Client, redis.Client, models.OnFatalCB) (task.Scheduler, error)); ok {
+		return returnFunc(parentCtx, schedulerConfig, instanceIndex, dbClient, redisClient, onFatalCB)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, models.TaskSchedulerConfig, db.Client, redis.Client, models.OnFatalCB) task.Scheduler); ok {
-		r0 = returnFunc(parentCtx, schedulerConfig, dbClient, redisClient, onFatalCB)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.TaskSchedulerConfig, int, db.Client, redis.Client, models.OnFatalCB) task.Scheduler); ok {
+		r0 = returnFunc(parentCtx, schedulerConfig, instanceIndex, dbClient, redisClient, onFatalCB)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(task.Scheduler)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, models.TaskSchedulerConfig, db.Client, redis.Client, models.OnFatalCB) error); ok {
-		r1 = returnFunc(parentCtx, schedulerConfig, dbClient, redisClient, onFatalCB)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, models.TaskSchedulerConfig, int, db.Client, redis.Client, models.OnFatalCB) error); ok {
+		r1 = returnFunc(parentCtx, schedulerConfig, instanceIndex, dbClient, redisClient, onFatalCB)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -419,14 +420,15 @@ type UnitTestCallbackCollector_DefineTaskScheduler_Call struct {
 // DefineTaskScheduler is a helper method to define mock.On call
 //   - parentCtx context.Context
 //   - schedulerConfig models.TaskSchedulerConfig
+//   - instanceIndex int
 //   - dbClient db.Client
 //   - redisClient redis.Client
 //   - onFatalCB models.OnFatalCB
-func (_e *UnitTestCallbackCollector_Expecter) DefineTaskScheduler(parentCtx interface{}, schedulerConfig interface{}, dbClient interface{}, redisClient interface{}, onFatalCB interface{}) *UnitTestCallbackCollector_DefineTaskScheduler_Call {
-	return &UnitTestCallbackCollector_DefineTaskScheduler_Call{Call: _e.mock.On("DefineTaskScheduler", parentCtx, schedulerConfig, dbClient, redisClient, onFatalCB)}
+func (_e *UnitTestCallbackCollector_Expecter) DefineTaskScheduler(parentCtx interface{}, schedulerConfig interface{}, instanceIndex interface{}, dbClient interface{}, redisClient interface{}, onFatalCB interface{}) *UnitTestCallbackCollector_DefineTaskScheduler_Call {
+	return &UnitTestCallbackCollector_DefineTaskScheduler_Call{Call: _e.mock.On("DefineTaskScheduler", parentCtx, schedulerConfig, instanceIndex, dbClient, redisClient, onFatalCB)}
 }
 
-func (_c *UnitTestCallbackCollector_DefineTaskScheduler_Call) Run(run func(parentCtx context.Context, schedulerConfig models.TaskSchedulerConfig, dbClient db.Client, redisClient redis.Client, onFatalCB models.OnFatalCB)) *UnitTestCallbackCollector_DefineTaskScheduler_Call {
+func (_c *UnitTestCallbackCollector_DefineTaskScheduler_Call) Run(run func(parentCtx context.Context, schedulerConfig models.TaskSchedulerConfig, instanceIndex int, dbClient db.Client, redisClient redis.Client, onFatalCB models.OnFatalCB)) *UnitTestCallbackCollector_DefineTaskScheduler_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -436,17 +438,21 @@ func (_c *UnitTestCallbackCollector_DefineTaskScheduler_Call) Run(run func(paren
 		if args[1] != nil {
 			arg1 = args[1].(models.TaskSchedulerConfig)
 		}
-		var arg2 db.Client
+		var arg2 int
 		if args[2] != nil {
-			arg2 = args[2].(db.Client)
+			arg2 = args[2].(int)
 		}
-		var arg3 redis.Client
+		var arg3 db.Client
 		if args[3] != nil {
-			arg3 = args[3].(redis.Client)
+			arg3 = args[3].(db.Client)
 		}
-		var arg4 models.OnFatalCB
+		var arg4 redis.Client
 		if args[4] != nil {
-			arg4 = args[4].(models.OnFatalCB)
+			arg4 = args[4].(redis.Client)
+		}
+		var arg5 models.OnFatalCB
+		if args[5] != nil {
+			arg5 = args[5].(models.OnFatalCB)
 		}
 		run(
 			arg0,
@@ -454,6 +460,7 @@ func (_c *UnitTestCallbackCollector_DefineTaskScheduler_Call) Run(run func(paren
 			arg2,
 			arg3,
 			arg4,
+			arg5,
 		)
 	})
 	return _c
@@ -464,7 +471,7 @@ func (_c *UnitTestCallbackCollector_DefineTaskScheduler_Call) Return(scheduler t
 	return _c
 }
 
-func (_c *UnitTestCallbackCollector_DefineTaskScheduler_Call) RunAndReturn(run func(parentCtx context.Context, schedulerConfig models.TaskSchedulerConfig, dbClient db.Client, redisClient redis.Client, onFatalCB models.OnFatalCB) (task.Scheduler, error)) *UnitTestCallbackCollector_DefineTaskScheduler_Call {
+func (_c *UnitTestCallbackCollector_DefineTaskScheduler_Call) RunAndReturn(run func(parentCtx context.Context, schedulerConfig models.TaskSchedulerConfig, instanceIndex int, dbClient db.Client, redisClient redis.Client, onFatalCB models.OnFatalCB) (task.Scheduler, error)) *UnitTestCallbackCollector_DefineTaskScheduler_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -517,5 +524,57 @@ func (_c *UnitTestCallbackCollector_EstimateMIMEType_Call) Return(s string) *Uni
 
 func (_c *UnitTestCallbackCollector_EstimateMIMEType_Call) RunAndReturn(run func(data []byte) string) *UnitTestCallbackCollector_EstimateMIMEType_Call {
 	_c.Call.Return(run)
+	return _c
+}
+
+// TaskingOnFatal provides a mock function for the type UnitTestCallbackCollector
+func (_mock *UnitTestCallbackCollector) TaskingOnFatal(reporter string, err error, timestamp time.Time) {
+	_mock.Called(reporter, err, timestamp)
+	return
+}
+
+// UnitTestCallbackCollector_TaskingOnFatal_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'TaskingOnFatal'
+type UnitTestCallbackCollector_TaskingOnFatal_Call struct {
+	*mock.Call
+}
+
+// TaskingOnFatal is a helper method to define mock.On call
+//   - reporter string
+//   - err error
+//   - timestamp time.Time
+func (_e *UnitTestCallbackCollector_Expecter) TaskingOnFatal(reporter interface{}, err interface{}, timestamp interface{}) *UnitTestCallbackCollector_TaskingOnFatal_Call {
+	return &UnitTestCallbackCollector_TaskingOnFatal_Call{Call: _e.mock.On("TaskingOnFatal", reporter, err, timestamp)}
+}
+
+func (_c *UnitTestCallbackCollector_TaskingOnFatal_Call) Run(run func(reporter string, err error, timestamp time.Time)) *UnitTestCallbackCollector_TaskingOnFatal_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 string
+		if args[0] != nil {
+			arg0 = args[0].(string)
+		}
+		var arg1 error
+		if args[1] != nil {
+			arg1 = args[1].(error)
+		}
+		var arg2 time.Time
+		if args[2] != nil {
+			arg2 = args[2].(time.Time)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *UnitTestCallbackCollector_TaskingOnFatal_Call) Return() *UnitTestCallbackCollector_TaskingOnFatal_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *UnitTestCallbackCollector_TaskingOnFatal_Call) RunAndReturn(run func(reporter string, err error, timestamp time.Time)) *UnitTestCallbackCollector_TaskingOnFatal_Call {
+	_c.Run(run)
 	return _c
 }

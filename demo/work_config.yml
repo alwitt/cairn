@@ -1,0 +1,24 @@
+# Work config of the local development worker. It runs all three parts. The cleanup window is
+# shortened past its default, so a development session sees finished tasks cleaned up.
+
+# The Cairn Work Scheduler
+schedulers:
+  enable: true
+  maintenanceIntSec: 30
+  cancellationGraceIntSec: 60
+
+# The Cairn Periodic Trigger
+timers:
+  enable: true
+  taskCleanupIntSec: 60
+  taskAgeOutSec: 300
+  active:
+    - type: maintenance
+      periodIntSec: 60
+
+# The Cairn Work Runner
+tasks:
+  enable: true
+  supported:
+    - type: maintenance
+      workers: 1

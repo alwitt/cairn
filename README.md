@@ -30,7 +30,7 @@ agent itself talks to `cairn`'s own MCP endpoint for every artifact operation.
 - [Configuration](#configuration)
 - [REST API](#rest-api) · [MCP API](#mcp-api)
 - [Worked example](#worked-example)
-- [The maintenance daemon](#the-maintenance-daemon)
+- [The worker](#the-worker)
 - [Development](#development)
 
 ## Concepts
@@ -149,7 +149,7 @@ credentials.
 | Process | What it does | Scaling |
 |---|---|---|
 | `cairn server` | Serves the REST API (operator, ID-addressed) and the MCP endpoint (agent, name-addressed). Launches transfer sidecars. | Horizontally scalable — replicas are interchangeable. |
-| `cairn maintainer` | The periodic reconciliation loop and object reclamation. | **Single instance.** Its Task Engine worker name must be unique per replica, and a second replica's sweep would only re-raise work the first already covers. |
+| `cairn worker` | Background work: the periodic maintenance sweep, and the cleanup of finished tasks. Its work config decides which parts it runs (see [The worker](#the-worker)). | Workers can run side by side. Each worker name must be unique, and the same across that worker's restarts. Each active timer, and each scheduler index, must run on exactly one worker. |
 
 ### Where the credentials are
 
@@ -173,7 +173,7 @@ whose contents other containers own, and nothing more.
 - **Two Postgres instances** — cairn's own schema, and the [`tasking`](https://github.com/alwitt/tasking)
   Task Engine's. `tasking` defines and migrates its schema itself, so the two have separate
   migration histories and must not share a target.
-- **Redis** — backs the Task Engine's queues. Only the `maintainer` reads it.
+- **Redis** — backs the Task Engine's queues. Only the `worker` reads it.
 - **An S3-compatible object store**, and a bucket that already exists — cairn never creates one.
 - **The `alwitt/cairn-sidecar` image**, pullable by the deployment, and able to reach the object
   store on the configured `artifact.sidecar.networkMode`.
@@ -222,11 +222,13 @@ make up                  # stand up the local docker compose stack
 make dev-migrate         # apply cairn's DB migration
 make dev-tasking-migrate # apply tasking's DB migration
 make api &               # launch cairn's API server
-make mtn &               # launch cairn's maintenance runner
+make worker &            # launch cairn's worker
 ```
 
-`make api` and `make mtn` both rebuild first and then run in the foreground, so give each its own
-terminal or background it as above. Both read [`demo/server_config.yml`](./demo/server_config.yml).
+`make api` and `make worker` both rebuild first and then run in the foreground, so give each its
+own terminal or background it as above. Both read
+[`demo/server_config.yml`](./demo/server_config.yml). `make worker` also reads
+[`demo/work_config.yml`](./demo/work_config.yml).
 
 Tear the stack down with `make down`.
 
@@ -241,15 +243,20 @@ Tear the stack down with `make down`.
 | Redis | `127.0.0.1:3379` |
 | Object store (RustFS) | `172.90.0.1:9100`, console `172.90.0.1:9101` (`admin` / `password`) |
 
-The demo config shortens two maintenance windows well below their defaults so a development session
-actually sees a sweep run and its finished tasks reaped.
+The demo configs shorten some windows well below their defaults, so a development session sees a
+sweep run every minute, unused stored objects removed, and finished tasks cleaned up.
 
 ## Configuration
 
-Two inputs: a YAML config file (loaded through [Viper](https://github.com/spf13/viper)) and a
-handful of CLI flags. Anything omitted from the file falls back to a built-in default — see
-`InstallDefaultServerConfigValues` in [`models/config.go`](./models/config.go). Secrets are **never**
-in the file; they arrive as flags or environment variables.
+Three inputs, all loaded through [Viper](https://github.com/spf13/viper) or the flags:
+
+- **The config file** — read by both commands. Anything omitted falls back to a built-in default;
+  see `InstallDefaultServerConfigValues` in [`models/config.go`](./models/config.go).
+- **The work config file** — read only by `worker`. It says which parts that worker runs. See
+  `InstallDefaultWorkConfigValues` in [`models/work_config.go`](./models/work_config.go).
+- **CLI flags** — secrets, and what makes one worker different from another.
+
+Secrets are **never** in a file; they arrive as flags or environment variables.
 
 ### Config file
 
@@ -279,7 +286,7 @@ persistence:
       db: tasking
       user: cairn
 
-  # Backs the Task Engine's queues. Only the maintainer reads this.
+  # Backs the Task Engine's queues. Only the worker reads this.
   redis:
     host: 127.0.0.1
     port: 6379
@@ -344,25 +351,64 @@ artifact:
     # envs:  [{ name: ..., value: ... }]
     # hosts: [{ host: ..., address: ... }]
 
-# tasking Task Engine. One worker and one scheduler serve the deployment; the
-# maintainer is the process that runs them.
+# tasking Task Engine queues. Every process that uses the Task Engine reads them,
+# and they MUST be the same everywhere.
 tasking:
-  # MUST be unique per replica and stable across that replica's restarts — a worker
-  # reclaims the executions this name held before the last one.
-  workerName: cairn-worker
-  schedulerQueue: cairn-task-scheduler
-  taskQueue: cairn-tasks
-  schedulerMaintenanceIntSec: 30
+  queues:
+    scheduler:
+      task:                   # the Task Engine scheduler
+        name: cairn-task-scheduler
+        totalPartitions: 8    # N. A power of two, 1 to 4096.
+    runner:                   # one work queue per task type, and the type's retry policy
+      maintenance:
+        name: cairn-maintenance-tasks
+        retry:
+          initDelaySec: 1
+          maxRetries: 0       # a failed sweep is not retried; the next period runs a fresh one
+          # maxDelaySec: 60
 
 maintenance:
-  sweepIntSec: 300            # how often the reconciliation loop runs
   # The grace window separating an in-flight upload from an orphan. MUST comfortably
   # exceed the slowest upload, or a sweep will flag a transfer that is still running.
   objAgeOutSec: 3600
   # How long a stored object no version uses is kept, counted from when it was written.
   unreferencedObjAgeOutSec: 86400
-  taskAgeOutSec: 86400        # how long finished maintenance tasks are kept
 ```
+
+How often a sweep runs, and how long finished tasks are kept, are in the work config.
+
+### Work config file
+
+Read only by `worker`. It holds this worker's profile: which parts it runs, and how. One file can
+serve many workers; what makes each worker different is its flags.
+
+```yaml
+schedulers:                   # the Work Scheduler. Off by default.
+  enable: true
+  maintenanceIntSec: 30       # tasking's own backstop sweep, run by each partition. 10 or more.
+  cancellationGraceIntSec: 60 # 10 or more
+
+timers:                       # the Periodic Trigger. Off by default.
+  enable: true
+  taskCleanupIntSec: 300      # how often finished tasks are cleaned up
+  taskAgeOutSec: 86400        # how long finished tasks of every type are kept
+  active:                     # periodic work. Each active timer must run on exactly one worker.
+    - type: maintenance
+      periodIntSec: 300       # how often a maintenance sweep runs
+
+tasks:                        # the Work Runner. Off by default.
+  enable: true
+  supported:
+    - type: maintenance
+      workers: 1              # how many tasks of this type the worker runs at once
+```
+
+A worker refuses to start unless:
+
+- at least one of `schedulers`, `timers` and `tasks` is on;
+- no task type is listed twice in `timers.active`, or twice in `tasks.supported`;
+- with `tasks` on, it supports at least one task type;
+- every task type it names has a work queue in the config file's `tasking.queues.runner`.
 
 ### CLI flags
 
@@ -370,19 +416,36 @@ maintenance:
 |---|---|---|---|---|
 | `--log-level` | `-l` | `LOG_LEVEL` | global | `warn` |
 | `--json-log` | `-j` | `LOG_AS_JSON` | global | `false` |
-| `--sql-pw` | — | `CAIRN_APP_SQL_PASSWORD` | global, **required** | — |
-| `--s3-access-key` | — | `CAIRN_S3_ACCESS_KEY` | global, **required** | — |
-| `--s3-secret-key` | — | `CAIRN_S3_SECRET_KEY` | global, **required** | — |
-| `--config-file` | `-c` | `CAIRN_CONFIG_FILE` | both sub-commands, **required** | — |
-| `--tasking-sql-pw` | — | `CAIRN_TASKING_SQL_PASSWORD` | `maintainer` only, **required** | — |
+| `--config-file` | `-c` | `CAIRN_CONFIG_FILE` | both commands, **required** | — |
+| `--sql-pw` | — | `CAIRN_APP_SQL_PASSWORD` | `server`, **required**; `worker`, when its runner supports `maintenance` | — |
+| `--s3-access-key` | — | `CAIRN_S3_ACCESS_KEY` | `server`, **required**; `worker`, when its runner supports `maintenance` | — |
+| `--s3-secret-key` | — | `CAIRN_S3_SECRET_KEY` | `server`, **required**; `worker`, when its runner supports `maintenance` | — |
+| `--work-config-file` | `-w` | `CAIRN_WORK_CONFIG_FILE` | `worker`, **required** | — |
+| `--tasking-sql-pw` | — | `CAIRN_TASKING_SQL_PASSWORD` | `worker`, **required** | — |
+| `--worker-name` | — | `CAIRN_WORKER_NAME` | `worker`, when `tasks` is on | — |
+| `--scheduler-instance` | — | `CAIRN_SCHEDULER_INSTANCE` | `worker` | `0` |
+| `--scheduler-instances` | — | `CAIRN_SCHEDULER_INSTANCES` | `worker` | `1` |
+
+Global flags go before the command name, and the command's own flags after it:
 
 ```bash
 ./cairn -l info server -c demo/server_config.yml
-./cairn -l info maintainer -c demo/server_config.yml   # alias: mtn
+./cairn -l info worker -c demo/server_config.yml -w demo/work_config.yml \
+  --worker-name cairn-local-dev-worker   # alias: wkr
 ```
 
-`--tasking-sql-pw` is scoped to `maintainer` rather than global on purpose: the server opens no Task
-Engine database, so it is never asked for a credential it could not use.
+- **`--tasking-sql-pw`** is for `worker` only. The server opens no Task Engine database, so it is
+  never asked for a credential it could not use.
+- **`--sql-pw` and the `--s3-*` keys** are needed by a worker only when its runner supports
+  `maintenance`, because the maintenance sweep uses cairn's DB and the object store. That depends
+  on the work config, so the worker checks them after it reads that file.
+- **`--worker-name`** must be unique per worker, and the same across that worker's restarts. On
+  start, a worker takes back the tasks its name held before. It is a flag, not a config key,
+  because one work config file can serve many workers.
+- **`--scheduler-instance`** (i) and **`--scheduler-instances`** (M) split the scheduler
+  partitions between scheduler instances: instance i runs every partition `p` where `p % M == i`.
+  One scheduler needs neither flag. See
+  [Running more than one worker](#running-more-than-one-worker).
 
 ## REST API
 
@@ -555,21 +618,34 @@ cairn-demo update artifact -w my-ws -a report ./report-v2.pdf
 Run `cairn-demo --help` for the full command set, including renames, description updates, and the
 listing filters.
 
-## The maintenance daemon
+## The worker
 
-`make mtn` runs the second process. It reconciles the database against the two external systems
-cairn tracks — the object store and Docker — and reclaims orphaned objects through a `tasking` task.
-Four consequences you will actually observe:
+`make worker` runs the second process. It runs cairn's background work on the
+[`tasking`](https://github.com/alwitt/tasking) Task Engine, in up to three parts. Its work config
+turns each one on:
+
+| Part | What it does | Work config block |
+|---|---|---|
+| **Work Scheduler** | Runs the `tasking` scheduler partitions this instance owns. It routes each task to its type's work queue. | `schedulers` |
+| **Periodic Trigger** | Runs the timers. Each active timer submits one task of its type every period. One more timer deletes finished tasks. | `timers` |
+| **Work Runner** | Runs the `tasking` receiver, and the task types this worker supports. | `tasks` |
+
+The demo work config turns on all three, so one worker does everything.
+
+### Maintenance
+
+Today `maintenance` is the only task type. Each sweep reconciles the database against the two
+external systems cairn tracks — the object store and Docker — and deletes the objects no one
+claims. Five consequences you will actually observe:
 
 - **Deleting an artifact or a workspace deletes rows, not objects.** The stored objects its versions
   used stay, with their storage object rows. A stored object no version uses any more — its
   artifact was deleted, or a version limit pruned its versions — is removed by a later sweep once
   it is older than `maintenance.unreferencedObjAgeOutSec`, counted from when it was written.
 - **An object with no storage object row is reclaimed.** It comes from a failed upload, or a copy of
-  content another upload stored at the same time. A later sweep removes it, bounded by
-  `maintenance.sweepIntSec`
-  plus `maintenance.objAgeOutSec`. That grace window is what separates an orphan from an upload
-  still in flight.
+  content another upload stored at the same time. A later sweep removes it, bounded by the
+  maintenance timer's `periodIntSec` plus `maintenance.objAgeOutSec`. That grace window is what
+  separates an orphan from an upload still in flight.
 - **A volume removed behind cairn's back self-heals.** A `READY` workspace whose volume has vanished
   is corrected to `NONE`; a volume found for a `NONE` workspace is adopted back to `READY`. A volume
   is disposable scratch, so neither case is flagged as an incident.
@@ -577,9 +653,30 @@ Four consequences you will actually observe:
   They are kept, with no object, as evidence, and an artifact whose HEAD is one of them lists as
   `MISSING`. Find them with the state filter on any listing; repair one by uploading content for it
   again, or delete it.
+- **Finished tasks are deleted.** Every `timers.taskCleanupIntSec`, finished tasks of every type
+  older than `timers.taskAgeOutSec` are deleted from the Task Engine's database.
 
 The loop is level-triggered — every run re-derives what needs doing from durable state — so a
-restart resumes cleanly and a missed sweep simply gets redone.
+restart resumes cleanly and a missed sweep simply gets redone. A failed sweep is not retried; the
+next period runs a fresh one.
+
+### Running more than one worker
+
+The parts can be split across workers, and each part can scale out. These rules keep that safe:
+
+- **The queues are the same everywhere.** `tasking.queues` in the config file, N included, must
+  match in every worker and every API server.
+- **Each scheduler index runs once.** Every scheduler uses the same `--scheduler-instances` (M),
+  and each `--scheduler-instance` from 0 to M-1 runs on exactly one worker. M can be at most N.
+  When M changes, stop every scheduler before any starts again; a rolling restart is not safe.
+- **Changing N** means stopping everything and letting the old partition queues drain.
+- **Each active timer runs on exactly one worker.** cairn does not check this. Two would submit
+  each period's task twice: safe for maintenance, since a sweep is level-triggered, but wasteful.
+- **Every Periodic Trigger runs the cleanup timer.** Two of them both delete the same old tasks,
+  which is safe. One may log a failed delete for a task the other already removed.
+- **Runners can scale out.** `workers` counts per worker, so two runners that support
+  `maintenance` can run two sweeps at once. That is safe too, and also wasteful.
+- **Each `--worker-name` is unique**, and the same across that worker's restarts.
 
 ## Development
 
@@ -599,7 +696,7 @@ Common tasks are wrapped in the [`Makefile`](./Makefile):
 | `make dev-migrate` | Apply cairn's migration to the dev Postgres |
 | `make dev-tasking-migrate` | Apply tasking's migration to its dev Postgres |
 | `make api` | Build, then run the API server against the demo config |
-| `make mtn` | Build, then run the maintenance daemon against the demo config |
+| `make worker` | Build, then run a worker against the demo configs |
 | `make help` | List every target |
 
 The first `make` also installs the repo's `pre-commit` hooks, which needs `pip3`.

@@ -23,7 +23,7 @@ persistence:
       db: postgres
       user: tasking
 
-  # Backs the Task Engine's IPC queues. Only the maintainer entry point reads this today.
+  # Backs the Task Engine's IPC queues. Only the worker reads this today.
   redis:
     host: 127.0.0.1
     port: 3379
@@ -70,27 +70,27 @@ artifact:
     timeoutSecs: 120
     networkMode: cairn-dev
 
-# `tasking` Task Engine config. One worker and one scheduler serve the deployment, and the
-# maintainer entry point is the process that runs them.
+# `tasking` Task Engine queues. Every process that uses the Task Engine reads them, and they must
+# be the same everywhere. What each worker runs is in its work config (demo/work_config.yml).
 tasking:
-  # Must be unique per replica and stable across that replica's restarts - a worker reclaims the
-  # execution instances this name held before the last one. A single-instance development stack
-  # gets away with a fixed name.
-  workerName: cairn-local-dev-worker
-  schedulerQueue: cairn-local-dev-task-scheduler
-  taskQueue: cairn-local-dev-tasks
-  schedulerMaintenanceIntSec: 30
-  cancellationGraceIntSecs: 60
+  queues:
+    scheduler:
+      task: # the Task Engine scheduler
+        name: cairn-local-dev-task-scheduler
+        totalPartitions: 8
+    runner: # one work queue per task type, and the type's retry policy
+      maintenance:
+        name: cairn-local-dev-maintenance-tasks
+        retry:
+          initDelaySec: 1
+          maxRetries: 0 # a failed sweep is not retried; the next period runs a fresh one
 
-# Maintenance system config. The two windows below are shortened well past their defaults so a
-# development session actually sees a sweep run and its finished tasks reaped; a deployment wants
-# the far longer shipped values.
+# Maintenance system config. The sweep period and how long finished tasks are kept are in the
+# work config.
 maintenance:
-  sweepIntSec: 60
-  # The one window NOT shortened. It is what separates an in-flight upload from an orphan, so it
-  # has to stay comfortably clear of the sidecar timeout above.
+  # Not shortened past its default. It is what separates an in-flight upload from an orphan, so
+  # it has to stay comfortably clear of the sidecar timeout above.
   objAgeOutSec: 3600
   # Shortened, so content dropped by a delete or a version limit leaves the bucket within the
   # session.
   unreferencedObjAgeOutSec: 300
-  taskAgeOutSec: 300

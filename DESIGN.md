@@ -855,7 +855,7 @@ the agent downloads again to see the new content.
 | Delete workspace | Refuse unless `VolumeState = NONE` (§4.3); **deletes the workspace row**, cascading to its artifact rows and their versions (`ON DELETE CASCADE`) in one transaction. No object-store interaction — the storage objects the versions used stay, rows and bytes (§2.4), until maintenance removes those no version uses (§8.2.1 item 4). |
 | Create volume | Provision named volume (idempotent). |
 | Delete volume | **Refuse if mounted** (Docker-side check). |
-| **Reap unassociated objects** | Operator-triggered: **immediately launch the object-reaping `tasking` Task** (§8.3). The same Task the maintenance loop launches periodically — exposed here so an operator can force prompt reclamation instead of waiting for the next sweep. |
+| **Reap unassociated objects** | Operator-triggered: **immediately submit a `perform-maintenance` `tasking` Task** (§8.3). The same Task the Periodic Trigger submits each period — exposed here so an operator can force prompt reclamation instead of waiting for the next sweep. Not built yet (§9). |
 | **Generate staging PUT URL** | Caller supplies exact size + base64 SHA-256 (bound into the URL, §6.1 step 1); size cap may fail fast here. Pure object-store; returns `{url, staging_key}`; no DB. |
 | **Register artifact from staging** | §6.1 step 2. **Parent workspace must exist** (§7.5) — refuse otherwise. |
 | List artifacts | Metadata only; each artifact comes with its HEAD version and the HEAD's storage object (`ArtifactWithHead`, §2.2). A **`state` filter is a listing option**, one `HeadObjectStateENUM` value: by default only `PRESENT` (HEAD has its object) is returned, but the caller may ask for `MISSING` (HEAD lost its content, for triage, §8.2.1 item 3) or `ANY`. The option — not a hardcoded filter — decides what is returned. |
@@ -1316,20 +1316,20 @@ is the real guard (§7.5). Returns revision `1`.
 ## 8. Maintenance
 
 Maintenance is defined here as **what needs to be done**, not **how it is
-scheduled**. cairn runs its **own lightweight maintenance loop** that reconciles the
-DB against the two external systems it tracks, and offloads the one heavy, retriable
-job — object deletion — to the separate **`tasking`** task-execution engine as a
-fire-and-forget Task. Deletion is **decoupled** from
-artifact/workspace deletion entirely: purge is a plain row delete (§4.1), and the
-object store is continuously reconciled toward the DB. This document enumerates the
-maintainable aspects and their remedies; the loop's cadence is config.
+scheduled**. cairn runs a **periodic maintenance loop** that reconciles the DB
+against the two external systems it tracks. Each iteration is one fire-and-forget
+Task on the separate **`tasking`** task-execution engine, run by a `cairn worker`
+process (§8.3). Deletion is **decoupled** from artifact/workspace deletion entirely:
+purge is a plain row delete (§4.1), and the object store is continuously reconciled
+toward the DB. This document enumerates the maintainable aspects and their remedies;
+the loop's cadence is config.
 
 Two categories:
 - **§8.2 Data-consistency management** — reconcile the DB against the **object
   store** (artifact objects) and **Docker** (workspace volumes). Discipline:
   **ordering + async reconciliation**, **not** distributed transactions.
-- **§8.3 Object reaping** — the `tasking` Task that reclaims unassociated objects,
-  plus the maintenance loop that launches it and reaps its terminal Tasks.
+- **§8.3 Running maintenance** — the `perform-maintenance` Task that runs one
+  iteration, the worker that submits and runs it, and the cleanup of finished Tasks.
 
 ### 8.1 Single-bucket layout
 Staging and final storage share **one bucket** (multiple buckets would complicate
@@ -1361,22 +1361,22 @@ A `storage_objects` row stays after the versions that used it are pruned or dele
 with their artifact, so its object is still claimed by items 2–3. Item 4 removes such
 a row, and then its object, once it has aged out.
 
-The deletions (items 1, 2 and 4) are **detection only** — the actual object
-deletes are executed by the object-reaping `tasking` Task (§8.3), which **re-validates
-at delete time** (an object flagged now may gain a backing row before the delete
-runs). Item 3 is a cairn-side DB update.
+The deletions (items 1, 2 and 4) happen in the **same sweep that finds them**,
+inside the `perform-maintenance` Task (§8.3). Each is decided from that pass's own
+reads, so an object is deleted only if it is **still** unclaimed when the delete is
+decided (§8.3.1). Item 3 is a cairn-side DB update.
 
 1. **Aged staging objects** — any object under the staging prefix (a staging key
    never maps to an artifact row by construction) aged past the grace window: an
    upload/update that aborted before its best-effort cleanup (§6.1 step 6).
-   Reclaimed by the reap Task.
+   Deleted by the sweep.
 
 2. **Aged final objects with no backing row** — a final-prefix object named by no
    `storage_objects` row, aged past grace. Causes: a *failed register/update*
    (`CopyObject` succeeded, the transaction recording it did not); a *duplicate
    copy* (§6.1 step 2.6 — another upload of the same content recorded it first, so
    this copy got no row); or an *edit that lost the compare-and-swap* (§7.5.2 — its new key was
-   copied, but the transaction rolled back). One remedy — reclaimed by the reap Task.
+   copied, but the transaction rolled back). One remedy — deleted by the sweep.
 
 3. **Storage object row with a missing object** — a `storage_objects` row whose
    key resolves to no object. Detected for free by the same join. A **data-loss
@@ -1427,69 +1427,102 @@ workspace's volume — reconciliation just `VolumeInspect`s the stored `VolumeNa
 (This is strictly safer than a name-derived scheme, which would shift under a
 rename.)
 
-### 8.3 Object reaping (async, via `tasking`)
-Purge deletes rows, never objects (§4.1). Object reclamation is a **single reusable
-`tasking` Task** — `reap-objects` — that enacts the deletions §8.2.1 detects. It is
-the only place an object is ever deleted, and it is deliberately **level-triggered**:
-each run re-derives the orphan set from current state, so a lost, failed, or crashed
-reap simply gets redone next run. That property is what lets these Tasks be **fire-and-forget and untracked**: no
-tracking tables, no attempt cap, no revive, no per-object bookkeeping.
+### 8.3 Running maintenance (via `tasking`)
+Purge deletes rows, never objects (§4.1). One iteration of the maintenance loop is a
+**single reusable `tasking` Task** — `perform-maintenance` — that runs every §8.2
+reconciliation. It is the only place an object is ever deleted, and it is
+deliberately **level-triggered**: each run re-derives what to do from current state,
+so a lost, failed, or crashed run simply gets redone by the next one. That property
+is what lets these Tasks be **fire-and-forget and untracked**: no tracking tables,
+no retries, no per-object bookkeeping.
 
-Only the **Task engine** is used — no Workflows, so cairn embeds `tasking`'s task
-client + scheduler + a receiver for the `reap-objects` queue, and needs neither the
-workflow engine nor its `notify` feedback wiring.
+Only the **Task engine** is used — no Workflows, and no `notify` wiring. It runs in
+`cairn worker` processes, never in the API server. A worker runs up to three parts,
+as its work config turns them on:
 
-#### 8.3.1 The `reap-objects` Task
-Self-contained, idempotent, parallel-safe. It takes no parameters: each run sweeps
-the whole staging and final prefixes.
+| Part | What it runs |
+|---|---|
+| **Work Scheduler** | The `tasking` scheduler partitions this instance owns. It routes every Task type to the work queue configured for it. |
+| **Periodic Trigger** | The timers. Each active timer submits one Task of its type every period. One more timer deletes finished Tasks (§8.3.2). |
+| **Work Runner** | The `tasking` receiver, and the processors of the Task types this worker supports. |
+
+One worker can run all three, or the parts can be split across workers. The queues,
+and the partition count N, are in the common config, and must be the same in every
+process. Every scheduler uses the same instance count M, and each instance index
+runs exactly once. Each active timer runs on exactly one worker.
+
+#### 8.3.1 The `perform-maintenance` Task
+Self-contained, idempotent, parallel-safe. It takes no parameters. One run does the
+§8.2 reconciliations in this order. Each runs whatever the one before it did, except
+for a failure of cairn's own DB (§8.3.2):
+1. **Workspace volume states** (§8.2.2) — first, because it needs neither the object
+   store nor the storage object rows.
+2. **Aged staging objects** (§8.2.1 item 1).
+3. **Storage object rows no version uses** (§8.2.1 item 4) — before the reconcile,
+   so the reconcile never reads a row this run removed, and it reclaims bytes this
+   run failed to delete.
+4. **The storage object reconcile** (§8.2.1 items 2 and 3).
+
+The run takes its timestamp when it starts, not when it was submitted. Every grace
+window is measured back from it, so a run that waited in a queue still judges
+against current state.
+
+The object sweeps (2 and 4) walk the store a page at a time:
 1. **List** objects — key-paginated `ListObjects` (pass the previous page's last key
-   as `startingKey`), across both the staging and final prefixes (§8.1).
+   as `startingKey`), across the staging or the final prefix (§8.1).
 2. **Join + filter** — keep only keys that are **unassociated** (no `storage_objects`
    row names this key; staging keys are unassociated by construction) **and
-   aged past the grace window** (§8.2.1). This join is the **re-validation**: a key
-   is deleted only if it is *still* orphaned at execution time, closing the
-   flag-then-delete race against an in-flight upload.
+   aged past the grace window** (§8.2.1). This join, done as the delete is decided,
+   is the **re-validation**: a key is deleted only if it is *still* orphaned on this
+   pass. The reconcile reads the rows before it lists the store, so a row it read
+   always has its object already.
 3. **Delete** — bulk `DeleteObjects(bucket, keys)` per page (goutils S3, wrapping
    minio `RemoveObjects`); **404 / not-found = success**. Per-key hard failures are
    left for the next run to re-derive and retry.
 
 Two launch triggers, same Task:
-- **Maintenance loop** — periodically, as the routine reclamation sweep.
+- **Periodic Trigger** — the maintenance timer, every period (§8.3.2).
 - **Operator, on demand** — the "Reap unassociated objects" REST endpoint (§7.1),
   for prompt reclamation without waiting for the next sweep.
 
 Because deletion lags purge by up to a sweep interval, this is **eventually
 consistent** reclamation. If a deployment ever needs bounded-latency deletion (e.g.
-sensitive data), the fix is a *best-effort* immediate `reap-objects` launch on
-purge — a latency optimization, not a correctness dependency, so none of the coupled
-machinery returns.
+sensitive data), the fix is a *best-effort* immediate `perform-maintenance` launch
+on purge — a latency optimization, not a correctness dependency, so none of the
+coupled machinery returns.
 
 #### 8.3.2 Maintenance loop (the reconciliation backstop)
-cairn runs its **own** periodic loop (owned by the orchestration system; a restart
-resumes cleanly because every decision is derived from durable DB/store state, never
-in-memory progress). It:
-- runs the **§8.2 reconciliations** — object detection (launching `reap-objects`),
-  removal of storage objects no version uses (before the reconcile), missing-object
-  removal, and volume-state drift correction;
-- **reaps terminal `tasking` Tasks** — periodically `ListTasks` for cairn's
-  `reap-objects` Tasks in a terminal state (`COMPLETE` / `CANCELLED`) and
-  `DeleteTask`s them, so its fire-and-forget launches don't accumulate in `tasking`'s
-  DB. (These Tasks are never workflow-linked, so `DeleteTask` is never refused.)
+The loop is the Periodic Trigger's **maintenance timer**: a `maintenance` entry in
+the work config's `timers.active`. Every `periodIntSec` it submits one
+`perform-maintenance` Task through the Work Client, with 1.5 periods as its
+deadline. A Work Runner that supports `maintenance` runs it. A restart resumes
+cleanly, because every decision is derived from durable DB/store state, never
+in-memory progress.
 
-**Failure policy.** A `SQLError` from cairn's own DB (see `tasking`'s
-`models.SQLError` for the shape) is **not** swallowed: log it and **halt the loop**.
-A halted loop is a loud signal — the orchestration system restarts the process, which
-draws attention — and is far safer than a loop silently spinning against a broken or
-inconsistent database. Transient object-store or `tasking`-reachability failures are
-not fatal: the level-triggered sweep simply retries them next run.
+**Finished Tasks.** Every Periodic Trigger also runs a **cleanup timer**. Every
+`timers.taskCleanupIntSec` it lists cairn's finished Tasks of every type
+(`COMPLETE`, `FAILED`, `TIMEOUT`, `CANCELLED`) last updated more than
+`timers.taskAgeOutSec` ago, up to 100 per run, and `DeleteTask`s them, so the
+fire-and-forget launches don't accumulate in `tasking`'s DB. (These Tasks are never
+workflow-linked, so `DeleteTask` is never refused.)
+
+**Failure policy.** A `SQLError` from cairn's own DB (`goutils.SQLError`) is **not**
+swallowed: it is logged, and it **halts the iteration**. The remaining sweeps are
+skipped, and the Task fails as non-recoverable, so it is not retried. An iteration
+that keeps going against a broken or inconsistent database is far more dangerous
+than one that stops. The next period's Task runs a fresh sweep. Transient
+object-store or Docker failures are not fatal: they are logged, the iteration goes
+on, and the next run retries them.
 
 ---
 
 ## 9. Deferred / out of scope (for now)
 
-- **Maintenance scheduling** — object reaping runs on the **`tasking`** task engine
-  (§8.3); cairn's own maintenance-loop cadence (reconciliation interval, grace
-  window) is deployment config, set at implementation time.
+- **The API server submitting Tasks** — only `cairn worker` uses the Task engine
+  today. The "Reap unassociated objects" endpoint (§7.1) needs the server to submit
+  a `perform-maintenance` Task through its own Work Client, which also needs the
+  Task engine's DB and Redis. The queue settings are already in the common config,
+  where the server can read them.
 - **Error taxonomy** — REST HTTP status codes and the MCP structured-error shape
   for the various refusals (mounted-volume, `VolumeState ≠ NONE`, name collision,
   no-volume precondition, …) are left to **implementation time**.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/alwitt/cairn/db"
@@ -1305,6 +1306,32 @@ func TestManagerSetupWorkspaceVolume(t *testing.T) {
 		// The shell's own complaint is the only evidence of what went wrong, so it has to reach
 		// the caller rather than being flattened to an exit code.
 		assert.Contains(err.Error(), "Operation not permitted")
+	})
+
+	// A long output is cut short in the error, so one noisy sidecar can't flood the logs.
+	t.Run("long sidecar output is truncated", func(t *testing.T) {
+		assert := assert.New(t)
+
+		manager, _, mockVolumes, mockCallbacks := newUnitTestManagerWithVolumes(t)
+		entry := sampleWorkspace("unit-test-workspace")
+
+		mockVolumes.EXPECT().
+			GetVolume(mock.Anything, entry.VolumeName).
+			Return(runtime.ContainerVolume{}, nil, goutils.NewNotFoundError("absent", nil, true))
+		mockVolumes.EXPECT().
+			DefineVolume(mock.Anything, mock.Anything, mock.Anything).
+			Return(runtime.ContainerVolume{Name: entry.VolumeName}, nil).
+			Once()
+
+		// 2048 bytes are kept. The tail past them must not reach the error.
+		output := strings.Repeat("a", 2048) + "TAIL-PAST-THE-LIMIT"
+		expectVolumePrepRun(t, mockCallbacks, output, 1)
+
+		err := manager.SetupWorkspaceVolume(utCtx, entry, nil)
+		if assert.NotNil(err) {
+			assert.Contains(err.Error(), strings.Repeat("a", 2048)+"... (truncated)")
+			assert.NotContains(err.Error(), "TAIL-PAST-THE-LIMIT")
+		}
 	})
 }
 
