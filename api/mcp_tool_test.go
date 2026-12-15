@@ -632,7 +632,8 @@ func TestMCPDownloadArtifactTool(t *testing.T) {
 func TestMCPUploadArtifactTool(t *testing.T) {
 	// Case 1: the workspace is resolved and the operator is handed the source path, the new
 	// name, and the description. No artifact lookup happens - the name is meant to be free, and
-	// the operator pre-checks that itself.
+	// the operator pre-checks that itself. The agent gets both the confirmation and the revision
+	// as a field.
 	t.Run("resolves the workspace then uploads", func(t *testing.T) {
 		assert := assert.New(t)
 
@@ -640,6 +641,8 @@ func TestMCPUploadArtifactTool(t *testing.T) {
 		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateReady)
 		description := "collected scan output"
 		sourcePath := models.WorkspaceMountPath + "/work/scan.json"
+		created := mcpSampleArtifact(workspace.ID, "scan-json", &description)
+		created.Revision = 1
 
 		mocks.workspaces.EXPECT().
 			GetWorkspaceByName(mock.Anything, workspace.Name, nil).
@@ -647,7 +650,7 @@ func TestMCPUploadArtifactTool(t *testing.T) {
 			Once()
 		mocks.operator.EXPECT().
 			UploadArtifact(mock.Anything, workspace, sourcePath, "scan-json", &description, nil).
-			Return(mcpSampleArtifact(workspace.ID, "scan-json", &description), nil).
+			Return(created, nil).
 			Once()
 
 		result := callMCPTool(t, session, "upload_artifact", map[string]interface{}{
@@ -662,6 +665,13 @@ func TestMCPUploadArtifactTool(t *testing.T) {
 		assert.Contains(confirmation, "scan-json")
 		assert.Contains(confirmation, workspace.Name)
 		assert.Contains(confirmation, sourcePath)
+		assert.Contains(confirmation, "revision 1")
+
+		// the confirmation is repeated for clients that show only the structured result
+		var decoded api.MCPUploadArtifactResp
+		decodeMCPStructured(t, result, &decoded)
+		assert.Equal(int64(1), decoded.Revision)
+		assert.Equal(confirmation, decoded.Message)
 	})
 
 	// Case 2: the description is optional, and its absence reaches the operator as nil rather
@@ -760,7 +770,9 @@ func TestMCPUploadArtifactTool(t *testing.T) {
 // TestMCPUpdateArtifactTool validates the update_artifact tool.
 func TestMCPUpdateArtifactTool(t *testing.T) {
 	// Case 1: unlike upload, the artifact is resolved first - update replaces an existing
-	// entry, and resolving it is the pre-container check that it exists (see DESIGN §7.3).
+	// entry, and resolving it is the pre-container check that it exists (see DESIGN §7.3). The
+	// revision reported is the one the update returns, one past the resolved entry's, so a
+	// revision read off the resolved entry would fail this.
 	t.Run("resolves both entries then updates", func(t *testing.T) {
 		assert := assert.New(t)
 
@@ -768,6 +780,8 @@ func TestMCPUpdateArtifactTool(t *testing.T) {
 		workspace := mcpSampleWorkspace("unit-test-ws", models.WorkspaceVolumeStateReady)
 		entry := mcpSampleArtifact(workspace.ID, "scan-json", nil)
 		sourcePath := models.WorkspaceMountPath + "/work/scan.json"
+		updated := entry
+		updated.Revision = entry.Revision + 1
 
 		mocks.workspaces.EXPECT().
 			GetWorkspaceByName(mock.Anything, workspace.Name, nil).
@@ -779,7 +793,7 @@ func TestMCPUpdateArtifactTool(t *testing.T) {
 			Once()
 		mocks.operator.EXPECT().
 			UpdateArtifact(mock.Anything, workspace, entry, sourcePath, nil).
-			Return(entry, nil).
+			Return(updated, nil).
 			Once()
 
 		result := callMCPTool(t, session, "update_artifact", map[string]interface{}{
@@ -792,6 +806,13 @@ func TestMCPUpdateArtifactTool(t *testing.T) {
 		confirmation := mcpResultText(t, result)
 		assert.Contains(confirmation, entry.Name)
 		assert.Contains(confirmation, sourcePath)
+		assert.Contains(confirmation, fmt.Sprintf("revision %d", updated.Revision))
+
+		// the confirmation is repeated for clients that show only the structured result
+		var decoded api.MCPUpdateArtifactResp
+		decodeMCPStructured(t, result, &decoded)
+		assert.Equal(updated.Revision, decoded.Revision)
+		assert.Equal(confirmation, decoded.Message)
 	})
 
 	// Case 2: an unknown artifact is refused before the operator, so the two containers are

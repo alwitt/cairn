@@ -136,7 +136,8 @@ func (h MCPHandler) registerUploadArtifactTool(server *mcp.Server) error {
 			"the volume and can be retrieved later. Performed synchronously. The name must not " +
 			"already be taken in this workspace - use update_artifact to replace an existing " +
 			"artifact's content instead. Do not modify the file while this runs; a file that " +
-			"changes mid-transfer fails the upload. " + mcpVolumeMountNote
+			"changes mid-transfer fails the upload. The new artifact starts at revision 1. " +
+			mcpVolumeMountNote
 
 	return goutils.MCPAddTool(
 		&h.MCPHandler,
@@ -144,26 +145,27 @@ func (h MCPHandler) registerUploadArtifactTool(server *mcp.Server) error {
 		&mcp.Tool{Name: toolName, Description: toolDescription},
 		func(
 			ctxt context.Context, _ *mcp.CallToolRequest, in MCPUploadArtifactParams,
-		) (*mcp.CallToolResult, any, error) {
+		) (*mcp.CallToolResult, MCPUploadArtifactResp, error) {
 			if err := h.validator.Struct(&in); err != nil {
-				return nil, nil, goutils.NewValidationError(
+				return nil, MCPUploadArtifactResp{}, goutils.NewValidationError(
 					"upload_artifact parameters are not valid", err, true,
 				)
 			}
 
 			workspaceEntry, err := h.resolveWorkspace(ctxt, in.WorkspaceName)
 			if err != nil {
-				return nil, nil, goutils.NewRuntimeError(
+				return nil, MCPUploadArtifactResp{}, goutils.NewRuntimeError(
 					"Failed to fetch workspace '"+in.WorkspaceName+"'", err, true,
 				)
 			}
 
 			// The operator pre-checks the name is free before spending either container, so
 			// no availability check is made here (see DESIGN §7.3).
-			if _, err := h.artifactOperator.UploadArtifact(
+			created, err := h.artifactOperator.UploadArtifact(
 				ctxt, workspaceEntry, in.SourcePath, in.ArtifactName, in.Description, nil,
-			); err != nil {
-				return nil, nil, goutils.NewRuntimeError(
+			)
+			if err != nil {
+				return nil, MCPUploadArtifactResp{}, goutils.NewRuntimeError(
 					fmt.Sprintf(
 						"Failed to record artifact '%s' in workspace '%s'",
 						in.ArtifactName, in.WorkspaceName,
@@ -171,10 +173,14 @@ func (h MCPHandler) registerUploadArtifactTool(server *mcp.Server) error {
 				)
 			}
 
-			return goutils.MCPTextResult(fmt.Sprintf(
-				"artifact '%s' recorded in workspace '%s' from '%s'",
-				in.ArtifactName, in.WorkspaceName, in.SourcePath,
-			)), nil, nil
+			// One sentence for both results, so the two copies cannot drift apart.
+			message := fmt.Sprintf(
+				"artifact '%s' recorded in workspace '%s' from '%s' at revision %d",
+				in.ArtifactName, in.WorkspaceName, in.SourcePath, created.Revision,
+			)
+			return goutils.MCPTextResult(message),
+				MCPUploadArtifactResp{Message: message, Revision: created.Revision},
+				nil
 		},
 	)
 }
@@ -191,7 +197,8 @@ func (h MCPHandler) registerUpdateArtifactTool(server *mcp.Server) error {
 			"upload_artifact to create a new one. Its name and description are left as they " +
 			"are; only the content changes. This also repairs an artifact in the MISSING " +
 			"state, whose stored content was lost. Do not modify the file while this runs; a " +
-			"file that changes mid-transfer fails the upload. " + mcpVolumeMountNote
+			"file that changes mid-transfer fails the upload. Returns the new revision. " +
+			mcpVolumeMountNote
 
 	return goutils.MCPAddTool(
 		&h.MCPHandler,
@@ -199,9 +206,9 @@ func (h MCPHandler) registerUpdateArtifactTool(server *mcp.Server) error {
 		&mcp.Tool{Name: toolName, Description: toolDescription},
 		func(
 			ctxt context.Context, _ *mcp.CallToolRequest, in MCPUpdateArtifactParams,
-		) (*mcp.CallToolResult, any, error) {
+		) (*mcp.CallToolResult, MCPUpdateArtifactResp, error) {
 			if err := h.validator.Struct(&in); err != nil {
-				return nil, nil, goutils.NewValidationError(
+				return nil, MCPUpdateArtifactResp{}, goutils.NewValidationError(
 					"update_artifact parameters are not valid", err, true,
 				)
 			}
@@ -212,7 +219,7 @@ func (h MCPHandler) registerUpdateArtifactTool(server *mcp.Server) error {
 				ctxt, in.WorkspaceName, in.ArtifactName,
 			)
 			if err != nil {
-				return nil, nil, goutils.NewRuntimeError(
+				return nil, MCPUpdateArtifactResp{}, goutils.NewRuntimeError(
 					fmt.Sprintf(
 						"Failed to fetch artifact '%s' of workspace '%s'",
 						in.ArtifactName, in.WorkspaceName,
@@ -220,10 +227,13 @@ func (h MCPHandler) registerUpdateArtifactTool(server *mcp.Server) error {
 				)
 			}
 
-			if _, err := h.artifactOperator.UpdateArtifact(
+			// The revision comes from the entry the update returns, not the one resolved
+			// above: the update is what moves it.
+			updated, err := h.artifactOperator.UpdateArtifact(
 				ctxt, workspaceEntry, artifactEntry, in.SourcePath, nil,
-			); err != nil {
-				return nil, nil, goutils.NewRuntimeError(
+			)
+			if err != nil {
+				return nil, MCPUpdateArtifactResp{}, goutils.NewRuntimeError(
 					fmt.Sprintf(
 						"Failed to update artifact '%s' of workspace '%s'",
 						in.ArtifactName, in.WorkspaceName,
@@ -231,10 +241,14 @@ func (h MCPHandler) registerUpdateArtifactTool(server *mcp.Server) error {
 				)
 			}
 
-			return goutils.MCPTextResult(fmt.Sprintf(
-				"artifact '%s' of workspace '%s' updated from '%s'",
-				in.ArtifactName, in.WorkspaceName, in.SourcePath,
-			)), nil, nil
+			// One sentence for both results, so the two copies cannot drift apart.
+			message := fmt.Sprintf(
+				"artifact '%s' of workspace '%s' updated from '%s'; it is now at revision %d",
+				in.ArtifactName, in.WorkspaceName, in.SourcePath, updated.Revision,
+			)
+			return goutils.MCPTextResult(message),
+				MCPUpdateArtifactResp{Message: message, Revision: updated.Revision},
+				nil
 		},
 	)
 }

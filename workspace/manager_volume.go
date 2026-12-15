@@ -91,7 +91,7 @@ func (m *managerImpl) SetupWorkspaceVolume(
 
 	exists, err := m.findWorkspaceVolume(ctx, workspace)
 	if err != nil {
-		return models.NewWorkspaceMangerError(
+		return models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to set up workspace %s volume", workspace.ID), err, true,
 		)
 	}
@@ -104,7 +104,7 @@ func (m *managerImpl) SetupWorkspaceVolume(
 			},
 			nil,
 		); err != nil {
-			return models.NewWorkspaceMangerError(
+			return models.NewWorkspaceManagerError(
 				fmt.Sprintf("failed to set up workspace %s volume", workspace.ID),
 				goutils.NewDockerError(
 					fmt.Sprintf("failed to define volume '%s'", workspace.VolumeName), err, true,
@@ -134,7 +134,7 @@ func (m *managerImpl) SetupWorkspaceVolume(
 	// column stays `NONE` and the volume is left behind as an orphan for §8.2.2 to reconcile,
 	// rather than being advertised `READY` while unusable.
 	if err := m.prepareVolumePermissions(ctx, workspace); err != nil {
-		return models.NewWorkspaceMangerError(
+		return models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to set up workspace %s volume", workspace.ID), err, true,
 		)
 	}
@@ -151,7 +151,7 @@ func (m *managerImpl) SetupWorkspaceVolume(
 			return nil
 		},
 	); err != nil {
-		return models.NewWorkspaceMangerError(
+		return models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to set up workspace %s volume", workspace.ID), err, true,
 		)
 	}
@@ -176,7 +176,7 @@ func (m *managerImpl) ListWorkspaceVolumes(ctx context.Context) ([]string, error
 
 	observed, err := m.volumes.ListVolumes(ctx, &prefix)
 	if err != nil {
-		return nil, models.NewWorkspaceMangerError(
+		return nil, models.NewWorkspaceManagerError(
 			"failed to list workspace volumes",
 			goutils.NewDockerError(
 				fmt.Sprintf("failed to list volumes with prefix '%s'", prefix), err, true,
@@ -219,7 +219,7 @@ func (m *managerImpl) TeardownWorkspaceVolume(
 
 	exists, err := m.findWorkspaceVolume(ctx, workspace)
 	if err != nil {
-		return models.NewWorkspaceMangerError(
+		return models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to tear down workspace %s volume", workspace.ID), err, true,
 		)
 	}
@@ -229,7 +229,7 @@ func (m *managerImpl) TeardownWorkspaceVolume(
 		// §4.3), and it arrives as a `ConsistencyError` the caller can distinguish. Passing
 		// it through unwrapped keeps that distinction walkable.
 		if err := m.volumes.DeleteVolume(ctx, workspace.VolumeName, false); err != nil {
-			return models.NewWorkspaceMangerError(
+			return models.NewWorkspaceManagerError(
 				fmt.Sprintf("failed to tear down workspace %s volume", workspace.ID), err, true,
 			)
 		}
@@ -257,7 +257,7 @@ func (m *managerImpl) TeardownWorkspaceVolume(
 			return nil
 		},
 	); err != nil {
-		return models.NewWorkspaceMangerError(
+		return models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to tear down workspace %s volume", workspace.ID), err, true,
 		)
 	}

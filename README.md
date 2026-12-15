@@ -620,6 +620,18 @@ cairn-demo create artifact -w my-ws --name report ./report.pdf
 cairn-demo update artifact -w my-ws -a report ./report-v2.pdf
 ```
 
+That update added a second version; it did not overwrite the first. The `artifact` group works with
+one artifact's versions. Name the artifact once, before the command, and address a version by the
+ID `list` shows:
+
+```bash
+cairn-demo artifact -w my-ws -a report list                    # versions, oldest first, and HEAD
+cairn-demo artifact -w my-ws -a report get <id> --store-at ./report-v1.pdf
+cairn-demo artifact -w my-ws -a report head <id>               # move HEAD back to it
+cairn-demo artifact -w my-ws -a report max-versions --max 5    # asks before pruning
+cairn-demo list object --file ./report.pdf                     # does cairn already hold this file?
+```
+
 Run `cairn-demo --help` for the full command set, including renames, description updates, and the
 listing filters.
 

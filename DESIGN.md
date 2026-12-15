@@ -895,8 +895,8 @@ uses.
 |---|---|
 | `list_artifacts` | List artifacts in a workspace. Same `state` listing option as REST (§7.1), one value: defaults to `PRESENT`, `MISSING` or `ANY` requestable. Each entry carries its `state` (`PRESENT` or `MISSING`) and its `revision` (§2.2). |
 | `download_artifact` | Object → volume. Presign **GET** (`attachment`, §6.5); `cairn-download` sidecar mounts the volume at `/mnt/cairn/ws` (§4.4) and writes to `/mnt/cairn/ws/<path>`. Read direction, single sidecar, no core-register step. **The destination directory must already exist** — the agent prepares it first (§7.5.1). |
-| `upload_artifact` | Volume → object, **new** artifact. **Two sidecars** (stat/hash then upload) in front of the staging + register core path, §6.4 / §7.3. Parent workspace must exist (§7.5). |
-| `update_artifact` | Volume → object, replaces an **existing** artifact's bytes. Same two-sidecar flow as upload (§6.4) but calls the **update** core function. Parent workspace must exist (§7.5). |
+| `upload_artifact` | Volume → object, **new** artifact. **Two sidecars** (stat/hash then upload) in front of the staging + register core path, §6.4 / §7.3. Parent workspace must exist (§7.5). Returns revision `1`. |
+| `update_artifact` | Volume → object, replaces an **existing** artifact's bytes. Same two-sidecar flow as upload (§6.4) but calls the **update** core function. Parent workspace must exist (§7.5). Returns the new `revision`. |
 | `delete_artifact` | **Deletes the artifact row** and its versions, whether or not HEAD has its object; the storage objects stay (§2.4), until maintenance removes those no version uses (§8.2.1 item 4). Idempotent. |
 | `rename_artifact` | Updates an artifact's name (pure DB update). |
 | `read_text_artifact` | Object → tool result, for a **plain text** artifact (§7.6.1). Returns a range of lines plus the `revision` they belong to. No sidecar (§6.6). See §7.6.3. |

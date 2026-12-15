@@ -376,7 +376,7 @@ func (m *managerImpl) DefineNewWorkspace(
 			return nil
 		},
 	); err != nil {
-		return models.Workspace{}, models.NewWorkspaceMangerError(
+		return models.Workspace{}, models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to define new workspace '%s'", name), err, true,
 		)
 	}
@@ -412,7 +412,7 @@ func (m *managerImpl) GetWorkspace(
 			return nil
 		},
 	); err != nil {
-		return models.Workspace{}, unknownVolumeMountCount, models.NewWorkspaceMangerError(
+		return models.Workspace{}, unknownVolumeMountCount, models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to fetch workspace %s", id), err, true,
 		)
 	}
@@ -448,7 +448,7 @@ func (m *managerImpl) GetWorkspaceByName(
 			return nil
 		},
 	); err != nil {
-		return models.Workspace{}, unknownVolumeMountCount, models.NewWorkspaceMangerError(
+		return models.Workspace{}, unknownVolumeMountCount, models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to fetch workspace '%s'", name), err, true,
 		)
 	}
@@ -507,7 +507,7 @@ func (m *managerImpl) ListWorkspaces(
 			return nil
 		},
 	); err != nil {
-		return nil, models.NewWorkspaceMangerError("failed to list workspaces", err, true)
+		return nil, models.NewWorkspaceManagerError("failed to list workspaces", err, true)
 	}
 
 	return entries, nil
@@ -546,7 +546,7 @@ func (m *managerImpl) UpdateWorkspaceName(
 			return nil
 		},
 	); err != nil {
-		return models.Workspace{}, models.NewWorkspaceMangerError(
+		return models.Workspace{}, models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to update workspace %s name to '%s'", id, newName), err, true,
 		)
 	}
@@ -587,7 +587,7 @@ func (m *managerImpl) UpdateWorkspaceDescription(
 			return nil
 		},
 	); err != nil {
-		return models.Workspace{}, models.NewWorkspaceMangerError(
+		return models.Workspace{}, models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to update workspace %s description", id), err, true,
 		)
 	}
@@ -638,7 +638,7 @@ func (m *managerImpl) UpdateWorkspaceVolumeMeta(
 			return nil
 		},
 	); err != nil {
-		return models.Workspace{}, models.NewWorkspaceMangerError(
+		return models.Workspace{}, models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to update workspace %s volume metadata", id), err, true,
 		)
 	}
@@ -675,7 +675,7 @@ func (m *managerImpl) DeleteWorkspace(
 			return nil
 		},
 	); err != nil {
-		return models.NewWorkspaceMangerError(
+		return models.NewWorkspaceManagerError(
 			fmt.Sprintf("failed to delete workspace %s", workspaceID), err, true,
 		)
 	}

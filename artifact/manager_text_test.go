@@ -307,8 +307,8 @@ func assertRevisionConflict(assert *assert.Assertions, err error) {
 // assertManagerErrorOfKind verify an error is a manager error whose chain holds target's type.
 func assertManagerErrorOfKind[T error](assert *assert.Assertions, err error) {
 	assert.NotNil(err)
-	var managerErr models.ArtifactMangerError
-	assert.True(errors.As(err, &managerErr), "expected ArtifactMangerError, got %T: %v", err, err)
+	var managerErr models.ArtifactManagerError
+	assert.True(errors.As(err, &managerErr), "expected ArtifactManagerError, got %T: %v", err, err)
 	var target T
 	assert.True(errors.As(err, &target), "expected %T in the chain, got %T: %v", target, err, err)
 }

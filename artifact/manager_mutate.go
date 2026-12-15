@@ -77,7 +77,7 @@ func (m *managerImpl) RenameArtifact(
 			return nil
 		},
 	); err != nil {
-		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to update artifact %s name to '%s'", artifactID, newName), err, true,
 		)
 	}
@@ -173,7 +173,7 @@ func (m *managerImpl) UpdateArtifactDescription(
 			return nil
 		},
 	); err != nil {
-		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to update artifact %s description", artifactID), err, true,
 		)
 	}
@@ -224,7 +224,7 @@ func (m *managerImpl) UpdateArtifactVersionLimit(
 			return nil
 		},
 	); err != nil {
-		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to update artifact %s version limit", artifactID), err, true,
 		)
 	}
@@ -286,7 +286,7 @@ func (m *managerImpl) MoveArtifactHead(
 			return nil
 		},
 	); err != nil {
-		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to move artifact %s HEAD to version %s", artifactID, versionID),
 			err,
 			true,
@@ -324,7 +324,7 @@ func (m *managerImpl) DeleteArtifact(
 			return nil
 		},
 	); err != nil {
-		return models.NewArtifactMangerError(
+		return models.NewArtifactManagerError(
 			fmt.Sprintf("failed to delete artifact %s", artifactID), err, true,
 		)
 	}

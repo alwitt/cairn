@@ -381,7 +381,7 @@ func (r *fakeObjectReader) Close() error {
 	return r.closeErr
 }
 
-// assertManagerError verify an error is an ArtifactMangerError that still carries the original
+// assertManagerError verify an error is an ArtifactManagerError that still carries the original
 // failure at the top of the chain.
 //
 // The innermost error is matched on its rendered message rather than with `errors.Is`: the
@@ -390,9 +390,9 @@ func (r *fakeObjectReader) Close() error {
 func assertManagerError(assert *assert.Assertions, err error, wrapped error) {
 	assert.NotNil(err)
 
-	var managerErr models.ArtifactMangerError
+	var managerErr models.ArtifactManagerError
 	assert.True(
-		errors.As(err, &managerErr), "expected ArtifactMangerError, got %T: %v", err, err,
+		errors.As(err, &managerErr), "expected ArtifactManagerError, got %T: %v", err, err,
 	)
 
 	assert.Contains(
@@ -400,14 +400,14 @@ func assertManagerError(assert *assert.Assertions, err error, wrapped error) {
 	)
 }
 
-// assertBadInputError verify an error is an ArtifactMangerError wrapping a BadInputError. The
+// assertBadInputError verify an error is an ArtifactManagerError wrapping a BadInputError. The
 // manager reports caller-supplied violations this way so the API layer can map them onto a 4xx.
 func assertBadInputError(assert *assert.Assertions, err error) {
 	assert.NotNil(err)
 
-	var managerErr models.ArtifactMangerError
+	var managerErr models.ArtifactManagerError
 	assert.True(
-		errors.As(err, &managerErr), "expected ArtifactMangerError, got %T: %v", err, err,
+		errors.As(err, &managerErr), "expected ArtifactManagerError, got %T: %v", err, err,
 	)
 
 	var badInputErr goutils.BadInputError

@@ -62,7 +62,7 @@ func okTransferOutput(resolvedPath string) string {
 // Nesting it rather than returning a bare NotFoundError is the point: the operator has to
 // find the not-found through two layers of wrapping, which is what the real call gives it.
 func artifactNotFoundError(workspace models.Workspace, name string) error {
-	return models.NewArtifactMangerError(
+	return models.NewArtifactManagerError(
 		fmt.Sprintf("failed to fetch artifact '%s' of workspace %s", name, workspace.ID),
 		goutils.NewPersistenceError(
 			fmt.Sprintf("failed to read artifact '%s' of workspace %s", name, workspace.ID),

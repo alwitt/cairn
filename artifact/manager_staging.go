@@ -62,7 +62,7 @@ func (m *managerImpl) GetArtifactStagingPutURL(
 	if err := m.enforceSizeCap(
 		artifactSize, fmt.Sprintf("artifact staged for workspace %s", workspace.ID),
 	); err != nil {
-		return StagingUploadBundle{}, models.NewArtifactMangerError(
+		return StagingUploadBundle{}, models.NewArtifactManagerError(
 			fmt.Sprintf(
 				"failed to generate staging upload URL for workspace %s", workspace.ID,
 			), err, true,
@@ -73,7 +73,7 @@ func (m *managerImpl) GetArtifactStagingPutURL(
 
 	s3Client, err := m.s3Client(ctx)
 	if err != nil {
-		return StagingUploadBundle{}, models.NewArtifactMangerError(
+		return StagingUploadBundle{}, models.NewArtifactManagerError(
 			fmt.Sprintf(
 				"failed to generate staging upload URL for workspace %s", workspace.ID,
 			), err, true,
@@ -92,7 +92,7 @@ func (m *managerImpl) GetArtifactStagingPutURL(
 		contentType,
 	)
 	if err != nil {
-		return StagingUploadBundle{}, models.NewArtifactMangerError(
+		return StagingUploadBundle{}, models.NewArtifactManagerError(
 			fmt.Sprintf(
 				"failed to generate staging upload URL for workspace %s", workspace.ID,
 			), err, true,
@@ -163,7 +163,7 @@ func (m *managerImpl) RegisterNewArtifact(
 	logTags := m.GetLogTagsForContext(ctx)
 
 	failure := func(err error) (models.ArtifactWithHead, error) {
-		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactManagerError(
 			fmt.Sprintf(
 				"failed to register artifact '%s' in workspace %s", name, workspace.ID,
 			), err, true,
@@ -567,7 +567,7 @@ func (m *managerImpl) updateArtifactContent(
 	logTags := m.GetLogTagsForContext(ctx)
 
 	failure := func(err error) (models.ArtifactWithHead, error) {
-		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to update artifact %s content", artifact.ID), err, true,
 		)
 	}
@@ -802,7 +802,7 @@ func (m *managerImpl) StageTextBlob(
 ) (string, error) {
 	stagingObjKey, err := m.stageTextBlob(ctx, workspace.ID, content)
 	if err != nil {
-		return "", models.NewArtifactMangerError(
+		return "", models.NewArtifactManagerError(
 			fmt.Sprintf("failed to stage text for workspace %s", workspace.ID), err, true,
 		)
 	}
@@ -847,7 +847,7 @@ func (m *managerImpl) CreateTextArtifact(
 	activeSession db.Database,
 ) (models.ArtifactWithHead, error) {
 	if err := verifyArtifactNameFree(ctx, m, workspace, name, activeSession); err != nil {
-		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactManagerError(
 			fmt.Sprintf(
 				"failed to create text artifact '%s' in workspace %s", name, workspace.ID,
 			), err, true,
@@ -970,7 +970,7 @@ func (m *managerImpl) StageUpdatedArtifactText(
 	activeSession db.Database,
 ) (models.ArtifactWithHead, string, error) {
 	failure := func(err error) (models.ArtifactWithHead, string, error) {
-		return models.ArtifactWithHead{}, "", models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, "", models.NewArtifactManagerError(
 			fmt.Sprintf("failed to stage edit of artifact %s", artifactID), err, true,
 		)
 	}
@@ -1073,7 +1073,7 @@ func (m *managerImpl) EditTextArtifact(
 			Debug("Artifact changed during a text edit; starting over")
 	}
 
-	return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+	return models.ArtifactWithHead{}, models.NewArtifactManagerError(
 		fmt.Sprintf(
 			"artifact %s kept changing; gave up editing it after %d attempt(s)",
 			artifactID, maxAttempts,

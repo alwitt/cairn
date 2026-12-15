@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Test-drive CLI for the cairn workspace and artifact management API.
 
-Talks to the REST API exposed by `api/workspace.go` and `api/artifact.go`. Built with
-`click`, `requests` and `prompt-toolkit` so the endpoints can be exercised by hand against
-the dev stack.
+Talks to the REST API exposed by `api/workspace.go`, `api/artifact.go` and
+`api/storage_object.go`. Built with `click`, `requests` and `prompt-toolkit` so the endpoints
+can be exercised by hand against the dev stack.
 
 Workspaces and artifacts are addressed by name here even though the REST API keys them on
 UUID and ULID respectively; each command resolves the name through a list endpoint's
-exact-match filter first.
+exact-match filter first. Versions and storage objects have no name, so they are addressed by
+the ID a listing shows.
 
 Run under the `cairn` pyenv environment:
 
@@ -26,12 +27,22 @@ Examples:
     ./cairn-demo.py teardown workspace my-ws
     ./cairn-demo.py delete workspace my-ws
 
-    ./cairn-demo.py list artifact my-ws --state RECORDED
+    ./cairn-demo.py list artifact my-ws --state ANY
     ./cairn-demo.py create artifact -w my-ws --name report ./report.pdf
     ./cairn-demo.py get artifact -w my-ws report --presign
     ./cairn-demo.py get artifact -w my-ws report --store-at ./report.pdf
     ./cairn-demo.py update artifact -w my-ws -a report ./report-v2.pdf
     ./cairn-demo.py delete artifact -w my-ws report
+
+    ./cairn-demo.py artifact -w my-ws -a report list
+    ./cairn-demo.py artifact -w my-ws -a report get VERSION_ID --store-at ./report-v1.pdf
+    ./cairn-demo.py artifact -w my-ws -a report head VERSION_ID --revision 2
+    ./cairn-demo.py artifact -w my-ws -a report max-versions --max 5
+    ./cairn-demo.py artifact -w my-ws -a report rename
+    ./cairn-demo.py artifact -w my-ws -a report description
+
+    ./cairn-demo.py list object --file ./report.pdf
+    ./cairn-demo.py list object --unused
 
     ./cairn-demo.py volume download -w my-ws -a report /mnt/cairn/ws/out/report.bin
     ./cairn-demo.py volume upload -w my-ws --name report /mnt/cairn/ws/report.bin
@@ -59,16 +70,18 @@ DEFAULT_BASE_URL = "http://localhost:44123"
 # Mirrors the server's valid_name rule (models/validate.go), applied to workspace and artifact
 # names alike. Note it excludes the dot, so a file's basename is not usable as an artifact name -
 # which is why `create artifact` demands an explicit --name rather than deriving one.
-WORKSPACE_NAME_RE = re.compile(r"^[a-zA-Z0-9-_]+$")
+VALID_NAME_RE = re.compile(r"^[a-zA-Z0-9-_]+$")
 
 # The complete WorkspaceVolumeStateENUM (models/workspace.go). NONE means no persistent volume
 # has been provisioned; READY means one exists and can be mounted.
 VOLUME_STATES = ("NONE", "READY")
 
-# The complete ArtifactStateENUM (models/artifact.go). RECORDED means the backing object is
-# present and servable; MISSING_OBJECT means the row outlived its object and the artifact needs
-# repairing - which `update artifact` is how you do.
-ARTIFACT_STATES = ("RECORDED", "MISSING_OBJECT")
+# The complete HeadObjectStateENUM (models/artifact.go), the `state` filter of the artifact and
+# version listings. PRESENT means the bytes are there and servable. MISSING means they were lost:
+# the storage object is gone and the version has a null object. ANY means either. The filter
+# takes one value only. On an artifact it looks at the HEAD version; on a version, at that
+# version.
+OBJECT_STATES = ("PRESENT", "MISSING", "ANY")
 
 # Matches the sidecar's hashing stride (sidecar/cairn_sidecar/stat.py).
 HASH_CHUNK_BYTES = 1024 * 1024
@@ -167,6 +180,41 @@ def artifact_update_from_volume_url(base_url, artifact_id):
     return f"{artifact_url(base_url, artifact_id)}/update-from-volume"
 
 
+def artifact_name_url(base_url, artifact_id):
+    """Artifact rename endpoint: /v1/artifacts/{artifactID}/name"""
+    return f"{artifact_url(base_url, artifact_id)}/name"
+
+
+def artifact_description_url(base_url, artifact_id):
+    """Artifact description endpoint: /v1/artifacts/{artifactID}/description"""
+    return f"{artifact_url(base_url, artifact_id)}/description"
+
+
+def artifact_max_versions_url(base_url, artifact_id):
+    """Artifact version limit endpoint: /v1/artifacts/{artifactID}/max-versions"""
+    return f"{artifact_url(base_url, artifact_id)}/max-versions"
+
+
+def artifact_versions_url(base_url, artifact_id):
+    """Artifact version listing endpoint: /v1/artifacts/{artifactID}/versions"""
+    return f"{artifact_url(base_url, artifact_id)}/versions"
+
+
+def artifact_version_url(base_url, artifact_id, version_id):
+    """Single version endpoint: /v1/artifacts/{artifactID}/versions/{versionID}"""
+    return f"{artifact_versions_url(base_url, artifact_id)}/{version_id}"
+
+
+def artifact_current_version_url(base_url, artifact_id):
+    """HEAD move endpoint: /v1/artifacts/{artifactID}/current-version"""
+    return f"{artifact_url(base_url, artifact_id)}/current-version"
+
+
+def objects_url(base_url):
+    """Storage object listing endpoint: /v1/objects"""
+    return f"{base_url.rstrip('/')}/v1/objects"
+
+
 # ======================================================================================
 # Request and response handling
 
@@ -251,11 +299,11 @@ def resolve_artifact_id(base_url, workspace_id, workspace_name, name):
     out at most one entry - but the workspace has to be known first, which is why every
     artifact command takes one.
 
-    Both states are named explicitly because the endpoint otherwise defaults to RECORDED
-    alone (api/artifact.go), and a MISSING_OBJECT artifact has to stay reachable: repairing
-    one by replacing its content is exactly what `update artifact` is for.
+    The state is set to ANY because the endpoint otherwise lists PRESENT artifacts only
+    (api/artifact.go). An artifact whose HEAD lost its content has to stay reachable: new
+    content, or a move back to an older version, is how one is repaired.
     """
-    params = [("name", name)] + [("state", state) for state in ARTIFACT_STATES]
+    params = {"name": name, "state": "ANY"}
     resp = call("get", workspace_artifacts_url(base_url, workspace_id), params=params)
     body = decode(resp)
     if not resp.ok or not body.get("success", False):
@@ -451,11 +499,43 @@ def download_object(get_url, path, size):
             failure = f"Could not write {path}: {exc}"
 
     if failure is None and written != size:
-        failure = f"Downloaded {written} bytes, but the artifact records {size}"
+        failure = f"Downloaded {written} bytes, but the server records {size}"
     if failure is not None:
         Path(path).unlink(missing_ok=True)
         click.echo(failure, err=True)
         sys.exit(1)
+
+
+def fetch_and_store(url, presign, store_at, ttl, size_of):
+    """Fetch one artifact or version, print it, and optionally download its content.
+
+    Both fetches take the same `presign` and `ttl` parameters and answer with the same
+    optional `get_url`. Only where the byte count sits in the reply differs, and `size_of`
+    picks it out of the body.
+
+    A download needs a GET URL, so one is minted for `store_at` too. The URL is only printed
+    when `presign` is set.
+    """
+    params = {}
+    if presign or store_at:
+        params["presign"] = "true"
+    if ttl is not None:
+        params["ttl"] = ttl
+
+    resp = call("get", url, params=params)
+    body = decode(resp)
+    get_url = body.get("get_url")
+    if not presign:
+        # The URL carries its signature, so it is only printed for a caller who asked.
+        body.pop("get_url", None)
+    click.echo(json.dumps(body, indent=2))
+    if not resp.ok or not body.get("success", False):
+        fail(resp, body)
+
+    if store_at:
+        size = size_of(body)
+        download_object(get_url, store_at, size)
+        click.echo(f"Saved {size} bytes to {store_at}", err=True)
 
 
 # ======================================================================================
@@ -519,12 +599,12 @@ def _prompt_int(message, min_value=None, default=None, allow_blank=False):
     return default if not text else int(text)
 
 
-def _prompt_workspace_name(message):
-    """Prompt for a workspace name under the server's own charset rule."""
+def _prompt_name(message):
+    """Prompt for a workspace or artifact name under the server's own charset rule."""
     return prompt(
         message,
         validator=_RegexValidator(
-            WORKSPACE_NAME_RE, "Only alphanumeric characters, '-' and '_' are allowed"
+            VALID_NAME_RE, "Only alphanumeric characters, '-' and '_' are allowed"
         ),
         validate_while_typing=False,
     ).strip()
@@ -618,23 +698,75 @@ def list_workspace(ctx, volume_state):
 @click.argument("workspace")
 @click.option(
     "--state",
-    multiple=True,
-    type=click.Choice(ARTIFACT_STATES),
-    help="Filter by artifact state; repeat to match any of several.",
+    type=click.Choice(OBJECT_STATES),
+    default=None,
+    help="Filter by whether the HEAD version has its content (server default: PRESENT).",
 )
 @click.pass_context
 def list_artifact(ctx, workspace, state):
-    """List the artifacts in a workspace.
+    """List the artifacts in a workspace, each with its HEAD version and storage object.
 
-    Without --state the server lists RECORDED entries only, so a quarantined artifact stays
-    out of the way of a caller that did not ask for it. There are only two states, so naming
-    both is how you ask for everything.
+    Without --state the server lists PRESENT artifacts only, so one whose HEAD lost its
+    content stays out of the way of a caller that did not ask for it. MISSING lists only
+    those, and ANY lists everything.
     """
     base_url = ctx.obj["base_url"]
     workspace_id = resolve_workspace_id(base_url, workspace)
 
-    params = [("state", entry) for entry in state]
+    params = {"state": state} if state else {}
     resp = call("get", workspace_artifacts_url(base_url, workspace_id), params=params)
+    show(resp)
+
+
+@list_group.command("object")
+@click.option(
+    "--checksum",
+    multiple=True,
+    help="Filter by base64 SHA-256 checksum; repeat to match any of several.",
+)
+@click.option(
+    "--id",
+    "object_ids",
+    multiple=True,
+    help="Filter by storage object ID; repeat to match any of several.",
+)
+@click.option(
+    "--file",
+    "files",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, readable=True),
+    help="Filter by the checksum of this local file; repeat to match any of several.",
+)
+@click.option(
+    "--unused", is_flag=True, help="Only list objects no artifact version uses."
+)
+@click.pass_context
+def list_object(ctx, checksum, object_ids, files, unused):
+    """List the storage objects cairn holds, oldest first.
+
+    A storage object belongs to no workspace, so this covers the whole deployment. The
+    same content is stored once, however many artifact versions use it, so filtering by
+    checksum answers whether cairn already holds some content. --file works out that
+    checksum from a local file.
+
+    --unused lists the objects no version points at. Maintenance removes those next, once
+    they have aged out.
+    """
+    checksums = list(checksum)
+    for path in files:
+        click.echo(f"Hashing {path} ...", err=True)
+        _, sha256_b64 = hash_file(path)
+        checksums.append(sha256_b64)
+
+    # Repeated query parameters, one per value, which the handler OR's together. A base64
+    # checksum can hold '+', '/' and '='. requests percent-encodes all three, which matters
+    # for '+': sent as-is it arrives as a space, and the server refuses the checksum.
+    params = [("checksum", entry) for entry in checksums]
+    params += [("id", entry) for entry in object_ids]
+    if unused:
+        params.append(("unused", "true"))
+
+    resp = call("get", objects_url(ctx.obj["base_url"]), params=params)
     show(resp)
 
 
@@ -659,7 +791,7 @@ def create_workspace(ctx):
 
 
 def _create_workspace_interactive(ctx):
-    name = _prompt_workspace_name("Workspace Name: ")
+    name = _prompt_name("Workspace Name: ")
 
     description = prompt("Description [blank to omit]: ").strip()
 
@@ -763,39 +895,28 @@ def get_artifact(  # pylint: disable=too-many-arguments,too-many-positional-argu
 ):
     """Fetch one artifact by name, optionally with a download URL or its content.
 
+    The reply carries the artifact with its HEAD version and the HEAD's storage object, and
+    the content served is the HEAD's. `artifact get` serves an older version.
+
     --store-at downloads through a presigned GET URL, so it mints one just as --presign
     does, but the URL is only printed when --presign is given too. The parent directory
     must already exist, and a file already at the path is overwritten.
 
     --ttl can only shorten the link, never extend it past the deployment's configured
-    maximum, which is also the default. Asking to presign an artifact in state
-    MISSING_OBJECT is a hard 409 rather than a quietly absent URL - there is no object to
-    serve.
+    maximum, which is also the default. Asking to presign an artifact whose HEAD lost its
+    content is a hard 409 rather than a quietly absent URL - there is no object to serve.
     """
     base_url = ctx.obj["base_url"]
     workspace_id = resolve_workspace_id(base_url, workspace)
     artifact_id = resolve_artifact_id(base_url, workspace_id, workspace, name)
 
-    params = {}
-    if presign or store_at:
-        params["presign"] = "true"
-    if ttl is not None:
-        params["ttl"] = ttl
-
-    resp = call("get", artifact_url(base_url, artifact_id), params=params)
-    body = decode(resp)
-    get_url = body.get("get_url")
-    if not presign:
-        # The URL carries its signature, so it is only printed for a caller who asked.
-        body.pop("get_url", None)
-    click.echo(json.dumps(body, indent=2))
-    if not resp.ok or not body.get("success", False):
-        fail(resp, body)
-
-    if store_at:
-        size = body["artifact"]["size"]
-        download_object(get_url, store_at, size)
-        click.echo(f"Saved {size} bytes to {store_at}", err=True)
+    fetch_and_store(
+        artifact_url(base_url, artifact_id),
+        presign,
+        store_at,
+        ttl,
+        lambda body: body["artifact"]["head_object"]["size"],
+    )
 
 
 # ======================================================================================
@@ -824,7 +945,7 @@ def _update_workspace_name_interactive(ctx, name):
     base_url = ctx.obj["base_url"]
     workspace_id = resolve_workspace_id(base_url, name)
 
-    new_name = _prompt_workspace_name("New Workspace Name: ")
+    new_name = _prompt_name("New Workspace Name: ")
 
     # The rename endpoint takes its new name as a query parameter, not as a body - unlike the
     # other two update endpoints.
@@ -906,15 +1027,16 @@ def _update_workspace_volume_meta_interactive(ctx, name):
 @click.argument("path", type=click.Path(exists=True, dir_okay=False, readable=True))
 @click.pass_context
 def update_artifact(ctx, workspace, artifact, path):
-    """Replace an artifact's content with a new file.
+    """Replace an artifact's content with a new file, as a new version.
 
     The upload is the same two steps as a create; only the final call differs, since the
-    name and description stay as they were. The server copies the staged bytes to a fresh
-    object and flips the row over to it in one update, so there is no window where the
-    artifact points at nothing - but concurrent updates are last writer wins.
+    name and description stay as they were. New content adds a version and moves HEAD to it
+    in one update, so there is no window where the artifact points at nothing. Content one
+    of the artifact's versions already holds adds no version: HEAD moves to that one
+    instead. Either way `revision` goes up by one. Concurrent updates are last writer wins.
 
-    This is also the repair path for an artifact in state MISSING_OBJECT, which returns to
-    RECORDED once it has an object again.
+    This is also a repair path for an artifact whose HEAD lost its content: with a HEAD
+    that has its bytes again, it lists as PRESENT. `artifact head` is the other path.
     """
     base_url = ctx.obj["base_url"]
     workspace_id = resolve_workspace_id(base_url, workspace)
@@ -1138,12 +1260,13 @@ def volume_upload(ctx, workspace, name, description, source_path):
 def volume_update(ctx, workspace, artifact, source_path):
     """Replace an artifact's content with a file already in the workspace volume.
 
-    The name and description stay as they were; only the content moves. Concurrent updates are
-    last writer wins, as on the staging path.
+    The name and description stay as they were; only the content moves. As on the staging
+    path, new content adds a version and moves HEAD to it, content a version already holds
+    only moves HEAD back to that version, and concurrent updates are last writer wins.
 
-    This is the volume-side repair path for an artifact quarantined as MISSING_OBJECT, the
-    counterpart to what `update artifact` does from a local file: giving it an object again
-    returns it to RECORDED.
+    This is the volume-side repair path for an artifact whose HEAD lost its content, the
+    counterpart to what `update artifact` does from a local file: with a HEAD that has its
+    bytes again, it lists as PRESENT.
     """
     base_url = ctx.obj["base_url"]
     workspace_id = resolve_workspace_id(base_url, workspace)
@@ -1154,6 +1277,233 @@ def volume_update(ctx, workspace, artifact, source_path):
         artifact_update_from_volume_url(base_url, artifact_id),
         json={"source_path": source_path},
         timeout=VOLUME_TRANSFER_TIMEOUT_SECS,
+    )
+    show(resp)
+
+
+# ======================================================================================
+# artifact
+#
+# Commands on one artifact, named once on the group: `artifact -w WS -a NAME <command>`. Most
+# of them work with its versions (DESIGN §2.4). A version has no name, so it is addressed by
+# the ID that `artifact ... list` shows.
+
+
+@cli.group("artifact")
+@click.option(
+    "-w", "--workspace", default=None, help="Workspace holding the artifact (required)."
+)
+@click.option("-a", "--artifact", default=None, help="Name of the artifact (required).")
+@click.pass_context
+def artifact_group(ctx, workspace, artifact):
+    """Work with one artifact: its versions, version limit, name and description.
+
+    -w and -a go before the command, as in `artifact -w my-ws -a report list`.
+    """
+    ctx.obj["workspace"] = workspace
+    ctx.obj["artifact"] = artifact
+
+
+def _resolve_target(ctx):
+    """Resolve the artifact the `artifact` group names, returning (base_url, artifact_id).
+
+    The group's -w and -a are checked here rather than marked required. Click checks a
+    group's required options before it reaches the command, which would make
+    `artifact list --help` fail. Resolving here, not in the group, also keeps --help from
+    calling the server.
+    """
+    workspace = ctx.obj["workspace"]
+    artifact = ctx.obj["artifact"]
+    if not workspace or not artifact:
+        raise click.UsageError(
+            "`artifact` needs -w/--workspace and -a/--artifact, given before the command."
+        )
+
+    base_url = ctx.obj["base_url"]
+    workspace_id = resolve_workspace_id(base_url, workspace)
+    return base_url, resolve_artifact_id(base_url, workspace_id, workspace, artifact)
+
+
+@artifact_group.command("list")
+@click.option(
+    "--state",
+    type=click.Choice(OBJECT_STATES),
+    default=None,
+    help="Filter by whether the version has its content (server default: ANY).",
+)
+@click.pass_context
+def artifact_list(ctx, state):
+    """List the artifact's versions, oldest first.
+
+    Each version comes with the storage object holding its bytes, and the reply names the
+    HEAD version in `head_version_id`. Unlike `list artifact`, the server lists every
+    version by default: a version whose bytes were lost shows with a null `object`.
+    """
+    base_url, artifact_id = _resolve_target(ctx)
+
+    params = {"state": state} if state else {}
+    resp = call("get", artifact_versions_url(base_url, artifact_id), params=params)
+    show(resp)
+
+
+@artifact_group.command("get")
+@click.argument("version_id")
+@click.option(
+    "--presign", is_flag=True, help="Also mint and print a presigned GET URL."
+)
+@click.option(
+    "--store-at",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Download the version's content to this file path.",
+)
+@click.option(
+    "--ttl", type=int, default=None, help="Requested GET URL lifetime, in seconds."
+)
+@click.pass_context
+def artifact_get(ctx, version_id, presign, store_at, ttl):
+    """Fetch one version of the artifact, optionally with a download URL or its content.
+
+    The version must belong to this artifact; another artifact's version is not found.
+    --presign, --store-at and --ttl work as they do on `get artifact`. A version whose bytes
+    were lost has nothing to serve, so asking for a URL for one is a 409.
+    """
+    base_url, artifact_id = _resolve_target(ctx)
+
+    fetch_and_store(
+        artifact_version_url(base_url, artifact_id, version_id),
+        presign,
+        store_at,
+        ttl,
+        lambda body: body["version"]["object"]["size"],
+    )
+
+
+@artifact_group.command("head")
+@click.argument("version_id")
+@click.option(
+    "--revision",
+    type=int,
+    default=None,
+    help="Only move HEAD while the artifact is at this revision.",
+)
+@click.pass_context
+def artifact_head(ctx, version_id, revision):
+    """Move the artifact's HEAD to one of its versions.
+
+    A pure DB update: the version's content is already stored. Every move raises the
+    artifact's `revision` by one, even a move to the version already at HEAD. HEAD can't
+    move onto a version whose bytes were lost; that is a 409.
+
+    With --revision the move is a compare-and-swap. It only happens while the artifact is
+    still at that revision, and is a 409 otherwise. Without it, the last writer wins.
+    """
+    base_url, artifact_id = _resolve_target(ctx)
+
+    params = {"version": version_id}
+    if revision is not None:
+        params["revision"] = revision
+    resp = call(
+        "put", artifact_current_version_url(base_url, artifact_id), params=params
+    )
+    show(resp)
+
+
+@artifact_group.command("max-versions")
+@click.option(
+    "--max",
+    "max_versions",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Keep at most this many versions.",
+)
+@click.option(
+    "--no-limit", is_flag=True, help="Remove the limit and keep every version."
+)
+@click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
+@click.pass_context
+def artifact_max_versions(ctx, max_versions, no_limit, yes):
+    """Set how many versions the artifact keeps, or remove the limit.
+
+    Give exactly one of --max and --no-limit. A limit below the current version count prunes
+    the oldest versions at once, and that can't be undone, so this asks first unless -y is
+    given. HEAD counts toward the limit but is never pruned. A pruned version's storage
+    object stays until the maintenance sweep finds no version uses it. The artifact's
+    `revision` does not change.
+    """
+    if (max_versions is not None) == no_limit:
+        raise click.UsageError("Give exactly one of --max and --no-limit.")
+
+    base_url, artifact_id = _resolve_target(ctx)
+
+    if max_versions is not None and not yes:
+        resp = call(
+            "get",
+            artifact_versions_url(base_url, artifact_id),
+            params={"state": "ANY"},
+        )
+        body = decode(resp)
+        if not resp.ok or not body.get("success", False):
+            fail(resp, body)
+
+        # `versions` is tagged `omitempty`, same as the other listings.
+        count = len(body.get("versions") or [])
+        if count > max_versions and not click.confirm(
+            f"'{ctx.obj['artifact']}' has {count} versions; a limit of {max_versions} "
+            f"prunes {count - max_versions} of the oldest (HEAD is always kept). Continue?"
+        ):
+            click.echo("Aborted.", err=True)
+            return
+
+    # Without `max` the server removes the limit.
+    params = {"max": max_versions} if max_versions is not None else {}
+    resp = call("put", artifact_max_versions_url(base_url, artifact_id), params=params)
+    show(resp)
+
+
+@artifact_group.command("rename")
+@click.pass_context
+def artifact_rename(ctx):
+    """Rename the artifact, prompting for the new name.
+
+    A pure DB update: object keys carry a random suffix, not the name, so nothing in the
+    object store moves. Names are unique within the workspace.
+    """
+    interactive(_artifact_rename_interactive, ctx)
+
+
+def _artifact_rename_interactive(ctx):
+    base_url, artifact_id = _resolve_target(ctx)
+
+    new_name = _prompt_name("New Artifact Name: ")
+
+    # As with the workspace rename, the new name goes in a query parameter, not a body.
+    resp = call(
+        "put", artifact_name_url(base_url, artifact_id), params={"name": new_name}
+    )
+    show(resp)
+
+
+@artifact_group.command("description")
+@click.pass_context
+def artifact_description(ctx):
+    """Change the artifact's description, prompting for the new text."""
+    interactive(_artifact_description_interactive, ctx)
+
+
+def _artifact_description_interactive(ctx):
+    base_url, artifact_id = _resolve_target(ctx)
+
+    description = prompt("Description [blank to clear]: ").strip()
+    if not description:
+        click.echo("Clearing the description.", err=True)
+
+    # The field is sent even when null, which is how the server is told to clear it - hence a
+    # blank entry becomes an explicit None rather than an omitted key.
+    resp = call(
+        "put",
+        artifact_description_url(base_url, artifact_id),
+        json={"description": description or None},
     )
     show(resp)
 
@@ -1172,10 +1522,12 @@ def delete():
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_context
 def delete_workspace(ctx, name, yes):
-    """Delete a workspace and, by cascade, its artifact records.
+    """Delete a workspace and, by cascade, its artifacts and their versions.
 
     Tear the persistent volume down first: the server answers 409 while the workspace still
-    has one. The reply is the bare response envelope, with no workspace in it.
+    has one. The storage objects the versions used stay until the maintenance sweep removes
+    the ones no version uses. The reply is the bare response envelope, with no workspace in
+    it.
     """
     if not yes and not click.confirm(
         f"Delete workspace '{name}' and all its artifacts?"
@@ -1197,10 +1549,11 @@ def delete_workspace(ctx, name, yes):
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_context
 def delete_artifact(ctx, workspace, name, yes):
-    """Delete an artifact from a workspace.
+    """Delete an artifact, with every version of it, from a workspace.
 
-    The record goes immediately; the backing object is left for the maintenance sweep to
-    reclaim. The reply is the bare response envelope, with no artifact in it.
+    The records go immediately. The storage objects the versions used stay until the
+    maintenance sweep removes the ones no version uses; another artifact may still use
+    the same content. The reply is the bare response envelope, with no artifact in it.
     """
     if not yes and not click.confirm(f"Delete artifact '{name}' from '{workspace}'?"):
         click.echo("Aborted.", err=True)

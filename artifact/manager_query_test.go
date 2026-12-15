@@ -72,7 +72,7 @@ func withLostContent(entry models.ArtifactWithHead) models.ArtifactWithHead {
 	return entry
 }
 
-// assertManagerPersistenceError verify an error is an ArtifactMangerError wrapping a
+// assertManagerPersistenceError verify an error is an ArtifactManagerError wrapping a
 // PersistenceError which in turn still carries the original persistence failure. The manager
 // stacks both layers, and the chain must stay walkable so callers can `errors.As` for the
 // underlying goutils error kind.
@@ -486,9 +486,9 @@ func TestManagerGenerateGetURLForArtifact(t *testing.T) {
 
 		assert.NotNil(err)
 
-		var managerErr models.ArtifactMangerError
+		var managerErr models.ArtifactManagerError
 		assert.True(
-			errors.As(err, &managerErr), "expected ArtifactMangerError, got %T: %v", err, err,
+			errors.As(err, &managerErr), "expected ArtifactManagerError, got %T: %v", err, err,
 		)
 
 		var consistencyErr goutils.ConsistencyError

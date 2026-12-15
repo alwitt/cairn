@@ -460,6 +460,27 @@ func NewMCPListArtifactsResp(artifacts []models.ArtifactWithHead) MCPListArtifac
 }
 
 // ======================================================================================
+// Artifact transfer tool call responses
+
+// MCPUploadArtifactResp response for the upload_artifact tool.
+type MCPUploadArtifactResp struct {
+	// Message the confirmation also carried as the tool's text result
+	Message string `json:"message" jsonschema:"the same confirmation as the tool's text result, repeated here for clients that show only this structured result"`
+
+	// Revision the new artifact's content revision
+	Revision int64 `json:"revision" jsonschema:"content revision of the new artifact, which is always 1"`
+}
+
+// MCPUpdateArtifactResp response for the update_artifact tool.
+type MCPUpdateArtifactResp struct {
+	// Message the confirmation also carried as the tool's text result
+	Message string `json:"message" jsonschema:"the same confirmation as the tool's text result, repeated here for clients that show only this structured result"`
+
+	// Revision the artifact's content revision after the update
+	Revision int64 `json:"revision" jsonschema:"content revision of the artifact after the update. It goes up by one on every update, even when the file matches content the artifact already has. Pass it to edit_text_artifact as base_revision to make a follow-up edit fail if anything changes in between."`
+}
+
+// ======================================================================================
 // Text artifact tool call responses
 
 // MCPReadTextArtifactResp response for the read_text_artifact tool.

@@ -105,7 +105,7 @@ func sampleWorkspace(name string) models.Workspace {
 // over a PersistenceError, over whichever goutils error the persistence layer raised. The API
 // classifies on the innermost one, so the tests must hand it the real nesting.
 func dbFailure(core error) error {
-	return models.NewWorkspaceMangerError(
+	return models.NewWorkspaceManagerError(
 		"simulated manager failure",
 		goutils.NewPersistenceError("simulated persistence failure", core, true),
 		true,
@@ -115,7 +115,7 @@ func dbFailure(core error) error {
 // volumeFailure build the error shape a manager volume call produces. The volume path has no
 // persistence layer beneath it, so the manager's error sits directly over the docker failure.
 func volumeFailure(core error) error {
-	return models.NewWorkspaceMangerError("simulated manager failure", core, true)
+	return models.NewWorkspaceManagerError("simulated manager failure", core, true)
 }
 
 // unknownWorkspace the persistence layer's answer for an ID that has no row.

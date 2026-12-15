@@ -154,7 +154,7 @@ func withLostContent(entry models.ArtifactWithHead) models.ArtifactWithHead {
 // error stacked over a PersistenceError, over whichever goutils error the persistence layer
 // raised. The API classifies on the innermost one, so the tests hand it the real nesting.
 func artifactDBFailure(core error) error {
-	return models.NewArtifactMangerError(
+	return models.NewArtifactManagerError(
 		"simulated manager failure",
 		goutils.NewPersistenceError("simulated persistence failure", core, true),
 		true,
@@ -164,7 +164,7 @@ func artifactDBFailure(core error) error {
 // artifactMgrFailure build the error shape an artifact manager object store call produces. There
 // is no persistence layer beneath it, so the manager's error sits directly over the cause.
 func artifactMgrFailure(core error) error {
-	return models.NewArtifactMangerError("simulated manager failure", core, true)
+	return models.NewArtifactManagerError("simulated manager failure", core, true)
 }
 
 // artifactOpFailure build the error shape an artifact operator call produces. A sidecar refusal

@@ -51,7 +51,7 @@ func (m *managerImpl) ListWorkspaceArtifacts(
 			return nil
 		},
 	); err != nil {
-		return nil, models.NewArtifactMangerError(
+		return nil, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to list workspace %s artifacts", workspace.ID), err, true,
 		)
 	}
@@ -74,7 +74,7 @@ func (m *managerImpl) GetArtifact(
 ) (models.ArtifactWithHead, error) {
 	entry, err := m.readArtifactEntry(ctx, artifactID, activeSession)
 	if err != nil {
-		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to fetch artifact %s", artifactID), err, true,
 		)
 	}
@@ -141,7 +141,7 @@ func (m *managerImpl) GetArtifactByName(
 			return nil
 		},
 	); err != nil {
-		return models.ArtifactWithHead{}, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to fetch artifact '%s' of workspace %s", name, workspace.ID),
 			err,
 			true,
@@ -219,7 +219,7 @@ func (m *managerImpl) GenerateGetURLForArtifact(
 	ctx context.Context, artifact models.ArtifactWithHead, ttl time.Duration,
 ) (string, error) {
 	if artifact.HeadObject == nil {
-		return "", models.NewArtifactMangerError(
+		return "", models.NewArtifactManagerError(
 			fmt.Sprintf("failed to generate GET URL for artifact %s", artifact.ID),
 			goutils.NewConsistencyError(
 				fmt.Sprintf(
@@ -233,7 +233,7 @@ func (m *managerImpl) GenerateGetURLForArtifact(
 
 	getURL, err := m.presignObjectGetURL(ctx, artifact.HeadObject.ObjectKey, ttl)
 	if err != nil {
-		return "", models.NewArtifactMangerError(
+		return "", models.NewArtifactManagerError(
 			fmt.Sprintf("failed to generate GET URL for artifact %s", artifact.ID), err, true,
 		)
 	}
@@ -294,7 +294,7 @@ func (m *managerImpl) ReadTextArtifactContent(
 	ctx context.Context, artifact models.ArtifactWithHead, offset int, limit *int,
 ) (TextArtifactContent, error) {
 	failure := func(err error) (TextArtifactContent, error) {
-		return TextArtifactContent{}, models.NewArtifactMangerError(
+		return TextArtifactContent{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to read text artifact %s", artifact.ID), err, true,
 		)
 	}
@@ -355,7 +355,7 @@ func (m *managerImpl) ReadImageArtifactContent(
 ) (ImageArtifactContent, error) {
 	entry, raw, err := m.readHeadContent(ctx, artifact, m.imageContentRule())
 	if err != nil {
-		return ImageArtifactContent{}, models.NewArtifactMangerError(
+		return ImageArtifactContent{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to read image artifact %s", artifact.ID), err, true,
 		)
 	}
@@ -452,7 +452,7 @@ func (m *managerImpl) ListArtifactVersions(
 			return nil
 		},
 	); err != nil {
-		return models.ArtifactWithHead{}, nil, models.NewArtifactMangerError(
+		return models.ArtifactWithHead{}, nil, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to list versions of artifact %s", artifactID), err, true,
 		)
 	}
@@ -491,7 +491,7 @@ func (m *managerImpl) GetArtifactVersion(
 			return nil
 		},
 	); err != nil {
-		return models.ArtifactVersionWithObject{}, models.NewArtifactMangerError(
+		return models.ArtifactVersionWithObject{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to fetch version %s of artifact %s", versionID, artifactID),
 			err,
 			true,
@@ -499,7 +499,7 @@ func (m *managerImpl) GetArtifactVersion(
 	}
 
 	if version.ArtifactID != artifactID {
-		return models.ArtifactVersionWithObject{}, models.NewArtifactMangerError(
+		return models.ArtifactVersionWithObject{}, models.NewArtifactManagerError(
 			fmt.Sprintf("failed to fetch version %s of artifact %s", versionID, artifactID),
 			goutils.NewNotFoundError(
 				fmt.Sprintf("artifact %s has no version '%s'", artifactID, versionID), nil, true,
@@ -535,7 +535,7 @@ func (m *managerImpl) GenerateGetURLForVersion(
 	)
 
 	if version.Object == nil {
-		return "", models.NewArtifactMangerError(
+		return "", models.NewArtifactManagerError(
 			failureMsg,
 			goutils.NewConsistencyError(
 				fmt.Sprintf(
@@ -549,7 +549,7 @@ func (m *managerImpl) GenerateGetURLForVersion(
 
 	getURL, err := m.presignObjectGetURL(ctx, version.Object.ObjectKey, ttl)
 	if err != nil {
-		return "", models.NewArtifactMangerError(failureMsg, err, true)
+		return "", models.NewArtifactManagerError(failureMsg, err, true)
 	}
 
 	return getURL, nil
@@ -586,7 +586,7 @@ func (m *managerImpl) ListStorageObjects(
 			return nil
 		},
 	); err != nil {
-		return nil, models.NewArtifactMangerError("failed to list storage objects", err, true)
+		return nil, models.NewArtifactManagerError("failed to list storage objects", err, true)
 	}
 
 	return objects, nil

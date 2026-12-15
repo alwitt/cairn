@@ -5,35 +5,35 @@ import "github.com/alwitt/goutils"
 // ======================================================================================
 // Workspace Module Error
 
-// WorkspaceMangerError encountered error operating the workspace manager
-type WorkspaceMangerError struct{ goutils.BaseError }
+// WorkspaceManagerError encountered error operating the workspace manager
+type WorkspaceManagerError struct{ goutils.BaseError }
 
-var _ error = *new(WorkspaceMangerError)
+var _ error = *new(WorkspaceManagerError)
 
-// NewWorkspaceMangerError build a WorkspaceMangerError, optionally capturing the call stack.
-func NewWorkspaceMangerError(message string, core error, getCallStack bool) WorkspaceMangerError {
-	base := goutils.BaseError{Name: "WorkspaceMangerError", Message: message, Core: core}
+// NewWorkspaceManagerError build a WorkspaceManagerError, optionally capturing the call stack.
+func NewWorkspaceManagerError(message string, core error, getCallStack bool) WorkspaceManagerError {
+	base := goutils.BaseError{Name: "WorkspaceManagerError", Message: message, Core: core}
 	if getCallStack {
 		base.Stack = goutils.GetCallStack(1)
 	}
-	return WorkspaceMangerError{BaseError: base}
+	return WorkspaceManagerError{BaseError: base}
 }
 
 // ======================================================================================
 // Artifact Module Error
 
-// ArtifactMangerError encountered error operating the artifact manager
-type ArtifactMangerError struct{ goutils.BaseError }
+// ArtifactManagerError encountered error operating the artifact manager
+type ArtifactManagerError struct{ goutils.BaseError }
 
-var _ error = *new(ArtifactMangerError)
+var _ error = *new(ArtifactManagerError)
 
-// NewArtifactMangerError build a ArtifactMangerError, optionally capturing the call stack.
-func NewArtifactMangerError(message string, core error, getCallStack bool) ArtifactMangerError {
-	base := goutils.BaseError{Name: "ArtifactMangerError", Message: message, Core: core}
+// NewArtifactManagerError build an ArtifactManagerError, optionally capturing the call stack.
+func NewArtifactManagerError(message string, core error, getCallStack bool) ArtifactManagerError {
+	base := goutils.BaseError{Name: "ArtifactManagerError", Message: message, Core: core}
 	if getCallStack {
 		base.Stack = goutils.GetCallStack(1)
 	}
-	return ArtifactMangerError{BaseError: base}
+	return ArtifactManagerError{BaseError: base}
 }
 
 // ArtifactRevisionConflictError a guarded artifact content update found the artifact no
@@ -114,7 +114,7 @@ func NewStorageObjectInUseError(
 
 // ArtifactOperatorError encountered error operating the artifact operator.
 //
-// Distinct from ArtifactMangerError so a caller can tell an orchestration failure - a sidecar
+// Distinct from ArtifactManagerError so a caller can tell an orchestration failure - a sidecar
 // that would not start, a source path outside the workspace volume - from the artifact
 // manager rejecting the work itself. A manager error raised mid-operation still surfaces
 // nested inside this one, so `errors.As` against either finds what it is looking for.

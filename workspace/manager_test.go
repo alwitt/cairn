@@ -173,15 +173,15 @@ func sampleWorkspaceWithVolumeSize(name string, sizeBytes int64) models.Workspac
 	return entry
 }
 
-// assertManagerDockerError verify an error is a WorkspaceMangerError wrapping a DockerError which
+// assertManagerDockerError verify an error is a WorkspaceManagerError wrapping a DockerError which
 // still carries the original Docker failure. Volume operations stack those two layers the way DB
-// operations stack WorkspaceMangerError over PersistenceError.
+// operations stack WorkspaceManagerError over PersistenceError.
 func assertManagerDockerError(assert *assert.Assertions, err error, wrapped error) {
 	assert.NotNil(err)
 
-	var managerErr models.WorkspaceMangerError
+	var managerErr models.WorkspaceManagerError
 	assert.True(
-		errors.As(err, &managerErr), "expected WorkspaceMangerError, got %T: %v", err, err,
+		errors.As(err, &managerErr), "expected WorkspaceManagerError, got %T: %v", err, err,
 	)
 
 	var dockerErr goutils.DockerError
@@ -192,7 +192,7 @@ func assertManagerDockerError(assert *assert.Assertions, err error, wrapped erro
 	)
 }
 
-// assertManagerError verify an error is a WorkspaceMangerError wrapping a PersistenceError which
+// assertManagerError verify an error is a WorkspaceManagerError wrapping a PersistenceError which
 // in turn still carries the original persistence error. The manager stacks both layers, and the
 // chain must stay walkable so callers can `errors.As` for the underlying goutils error kind.
 //
@@ -202,9 +202,9 @@ func assertManagerDockerError(assert *assert.Assertions, err error, wrapped erro
 func assertManagerError(assert *assert.Assertions, err error, wrapped error) {
 	assert.NotNil(err)
 
-	var managerErr models.WorkspaceMangerError
+	var managerErr models.WorkspaceManagerError
 	assert.True(
-		errors.As(err, &managerErr), "expected WorkspaceMangerError, got %T: %v", err, err,
+		errors.As(err, &managerErr), "expected WorkspaceManagerError, got %T: %v", err, err,
 	)
 
 	var persistenceErr goutils.PersistenceError
@@ -1298,9 +1298,9 @@ func TestManagerSetupWorkspaceVolume(t *testing.T) {
 		err := manager.SetupWorkspaceVolume(utCtx, entry, nil)
 		assert.NotNil(err)
 
-		var managerErr models.WorkspaceMangerError
+		var managerErr models.WorkspaceManagerError
 		assert.True(
-			errors.As(err, &managerErr), "expected WorkspaceMangerError, got %T: %v", err, err,
+			errors.As(err, &managerErr), "expected WorkspaceManagerError, got %T: %v", err, err,
 		)
 
 		// The shell's own complaint is the only evidence of what went wrong, so it has to reach
@@ -1478,9 +1478,9 @@ func TestManagerTeardownWorkspaceVolume(t *testing.T) {
 		err := manager.TeardownWorkspaceVolume(utCtx, entry, nil)
 		assert.NotNil(err)
 
-		var managerErr models.WorkspaceMangerError
+		var managerErr models.WorkspaceManagerError
 		assert.True(
-			errors.As(err, &managerErr), "expected WorkspaceMangerError, got %T: %v", err, err,
+			errors.As(err, &managerErr), "expected WorkspaceManagerError, got %T: %v", err, err,
 		)
 
 		var consistencyErr goutils.ConsistencyError

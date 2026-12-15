@@ -107,7 +107,7 @@ func TestOperatorDownloadArtifact(t *testing.T) {
 		operator, mocks := newUnitTestOperator(t)
 		workspace := sampleWorkspace("unit-test-workspace")
 		entry := withLostContent(sampleArtifact(workspace, "unit-test-artifact"))
-		lostErr := models.NewArtifactMangerError(
+		lostErr := models.NewArtifactManagerError(
 			"artifact HEAD lost its content",
 			goutils.NewConsistencyError("HEAD version has no storage object", nil, true),
 			true,
